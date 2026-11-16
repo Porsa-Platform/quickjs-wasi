@@ -214,6 +214,11 @@ export interface MemoryUsage {
   binaryObjectCount: number;
   /** Binary object memory size */
   binaryObjectSize: number;
+  /**
+   * Bytes currently allocated from WASM linear memory. This is the value
+   * `memoryLimit` is enforced against. Same value as `vm.getAllocatedSize()`.
+   */
+  allocatedSize: number;
 }
 
 export interface QuickJSOptions {
@@ -232,8 +237,9 @@ export interface QuickJSOptions {
   wasi?: WasiOptions;
   /**
    * Maximum memory the QuickJS runtime can allocate, in bytes.
-   * When exceeded, allocations fail and surface as JS exceptions
-   * (e.g. `InternalError: out of memory`).
+   * When exceeded, allocations fail with `InternalError: out of memory`.
+   * Guest code cannot catch this error: it propagates to the host as a
+   * {@link JSException}.
    */
   memoryLimit?: number;
   /**
@@ -383,6 +389,7 @@ interface QuickJSExports {
   qjs_free_cstring(strPtr: number): void;
   qjs_typeof(valPtr: number): number;
   qjs_is_exception(valPtr: number): number;
+  qjs_is_uncatchable_error(valPtr: number): number;
   qjs_is_undefined(valPtr: number): number;
   qjs_is_null(valPtr: number): number;
   qjs_is_bool(valPtr: number): number;
@@ -483,6 +490,7 @@ interface QuickJSExports {
   qjs_run_gc(): void;
   qjs_set_gc_threshold(threshold: number): void;
   qjs_get_gc_threshold(): number;
+  qjs_get_allocated_size(): number;
   qjs_compute_memory_usage(outPtr: number): void;
 
   // Snapshot support
@@ -546,16 +554,19 @@ const SNAPSHOT_HEADER_SIZE = 24;
 
 // ---- Deferred promise type ----
 
+/** Resolver failures throw on the host; resolve/reject remain one-shot. */
 export interface Deferred {
   /** Handle to the QuickJS promise object */
   handle: JSValueHandle;
-  /** A host-side Promise that resolves when the QuickJS promise settles */
+  /** Resolves on guest settlement; rejects if the VM terminates first. */
   settled: Promise<void>;
   /** Resolve the QuickJS promise with a value */
   resolve(value: JSValueHandle): void;
   /** Reject the QuickJS promise with a value */
   reject(value: JSValueHandle): void;
 }
+
+type PromiseResult = { value: JSValueHandle } | { error: JSValueHandle };
 
 // ---- QuickJS VM ----
 
@@ -566,6 +577,9 @@ export class QuickJS {
   private encoder = new TextEncoder();
   private decoder = new TextDecoder();
   private disposed = false;
+  private asyncFailure: { error: unknown } | undefined;
+  private hostSettlementDepth = 0;
+  private promiseWaiters = new Set<(error: unknown) => void>();
 
   /** Registry of host callbacks, keyed by function name */
   private hostCallbacks = new Map<string, HostFunction>();
@@ -1055,15 +1069,6 @@ export class QuickJS {
       }
     };
 
-    // Throw a host-side error into the QuickJS context so module loader
-    // failures surface with their real message instead of the generic
-    // "could not load module" error.
-    const throwIntoContext = (err: unknown): void => {
-      const errHandle = vm.newError(err instanceof Error ? err : String(err));
-      vm.exports.qjs_throw(errHandle.ptr);
-      errHandle.dispose();
-    };
-
     // Guard against async (or otherwise non-string-returning) module loader
     // callbacks. The WASM boundary is synchronous (a Promise cannot be
     // awaited here), so fail with a clear error instead of coercing the
@@ -1094,8 +1099,7 @@ export class QuickJS {
         const normalized = assertSyncString(vm.moduleNormalizeHandler(baseName, specifier), 'normalize');
         return vm.writeString(normalized).ptr;
       } catch (err) {
-        throwIntoContext(err);
-        return 0;
+        return vm.throwHostException(err);
       }
     };
 
@@ -1110,8 +1114,7 @@ export class QuickJS {
         new Uint32Array(vm.exports.memory.buffer, outLenPtr, 1)[0] = len;
         return ptr;
       } catch (err) {
-        throwIntoContext(err);
-        return 0;
+        return vm.throwHostException(err);
       }
     };
 
@@ -1157,14 +1160,11 @@ export class QuickJS {
       // host .stack into the guest, which would leak host file paths into
       // guest-observable space and shadow any guest backtrace. This error
       // is library-generated; there is no host stack worth preserving.
-      const errHandle = this.newError(
+      return this.throwHostException(
         `Host callback "${name}" is not registered: it was unregistered, ` +
           'its ephemeral function handle was disposed, or it was never ' +
           're-registered after a snapshot restore.'
       );
-      this.exports.qjs_throw(errHandle.ptr);
-      errHandle.dispose();
-      return 0;
     }
 
     // `thisPtr` and the argv entries are OWNED BY THE C TRAMPOLINE, which
@@ -1189,13 +1189,35 @@ export class QuickJS {
       const result = callback.call(thisHandle, ...args);
       return this.exports.qjs_dup_value(result.ptr);
     } catch (err) {
-      // Throw an exception inside QuickJS and return NULL to signal
-      // to the C trampoline that an exception was thrown.
-      const errHandle = this.newError(err instanceof Error ? err : String(err));
-      this.exports.qjs_throw(errHandle.ptr);
-      errHandle.dispose();
-      return 0;
+      return this.throwHostException(err);
     }
+  }
+
+  private exceptionToHandle(err: unknown): JSValueHandle {
+    if (err instanceof JSException && err.handle.vm === this && !err.handle.disposed) {
+      // Our duplicate keeps the caller's live value reusable. Disposed errors
+      // still have cached Error fields and use ordinary host-error conversion.
+      return err.handle.dup();
+    }
+    try {
+      return this.newError(err instanceof Error ? err : String(err));
+    } catch (conversionError) {
+      // Translating a host error may itself exhaust the guest limit. Forward
+      // that native exception instead of allocating another Error recursively.
+      if (!(conversionError instanceof JSException) || conversionError.handle.vm !== this) throw conversionError;
+      return conversionError.handle;
+    }
+  }
+
+  private isInterrupt(err: unknown): err is JSException {
+    return err instanceof JSException && err.handle.vm === this && !err.handle.disposed &&
+      this.exports.qjs_is_uncatchable_error(err.handle.ptr) !== 0;
+  }
+
+  private throwHostException(err: unknown): number {
+    using handle = this.exceptionToHandle(err);
+    using result = new JSValueHandle(this, this.exports.qjs_throw(handle.ptr));
+    return 0; // The C trampoline returns JS_EXCEPTION to the guest.
   }
 
   // ---- String helpers ----
@@ -1226,18 +1248,23 @@ export class QuickJS {
 
   /**
    * Check if a result handle is an exception and throw a JSException if so.
-   * Used internally by evalCode and callFunction.
+   * Used for evaluation, calls, and host value construction.
    */
   private throwIfException(result: JSValueHandle): JSValueHandle {
     if (this.exports.qjs_is_exception(result.ptr) !== 0) {
-      const exc = this.getException();
       result.dispose();
-      // Track the handle so it gets cleaned up if the VM is disposed
-      // before the caller disposes the exception.
-      this._ownedHandles.add(exc);
-      throw new JSException(exc);
+      this.throwPendingException();
     }
     return result;
+  }
+
+  private throwPendingException(): never {
+    const exc = this.getException();
+    // An exception outlives a scope that unwinds while propagating it.
+    this._activeScope?.delete(exc);
+    this._ownedHandles.add(exc);
+    exc._onDispose = () => this._ownedHandles.delete(exc);
+    throw new JSException(exc);
   }
 
   /**
@@ -1327,10 +1354,7 @@ export class QuickJS {
     let count = 0;
     while (this.exports.qjs_is_job_pending()) {
       const result = this.exports.qjs_execute_pending_job();
-      if (result < 0) {
-        const exc = this.getException();
-        throw new Error(`Job execution error: ${exc.toString()}`);
-      }
+      if (result < 0) this.throwPendingException();
       count++;
     }
     return count;
@@ -1367,10 +1391,10 @@ export class QuickJS {
    */
   getMemoryUsage(): MemoryUsage {
     this.assertNotDisposed();
-    // Allocate a buffer for 26 int64 fields (26 * 8 = 208 bytes)
-    const bufPtr = this.exports.wasm_malloc(26 * 8);
+    // Allocate a buffer for 27 int64 fields (27 * 8 = 216 bytes)
+    const bufPtr = this.exports.wasm_malloc(27 * 8);
     this.exports.qjs_compute_memory_usage(bufPtr);
-    const view = new BigInt64Array(this.exports.memory.buffer, bufPtr, 26);
+    const view = new BigInt64Array(this.exports.memory.buffer, bufPtr, 27);
     const result: MemoryUsage = {
       mallocSize: Number(view[0]),
       mallocLimit: Number(view[1]),
@@ -1398,9 +1422,30 @@ export class QuickJS {
       fastArrayElements: Number(view[23]),
       binaryObjectCount: Number(view[24]),
       binaryObjectSize: Number(view[25]),
+      allocatedSize: Number(view[26]),
     };
     this.exports.wasm_free(bufPtr);
     return result;
+  }
+
+  /**
+   * Bytes currently allocated from WASM linear memory by the QuickJS
+   * runtime: the value `memoryLimit` is enforced against.
+   *
+   * Constant-time: it reads a counter updated on every allocation and
+   * free. Use it for frequent sampling (for example, on every host call).
+   * `getMemoryUsage()` walks the whole heap to build its breakdown, so its
+   * cost grows with heap size.
+   *
+   * This is not the same number as `getMemoryUsage().mallocSize`, which
+   * counts the bytes QuickJS hands out. This value also counts allocator
+   * rounding and partially filled small-object arenas, so the two differ
+   * slightly (typically by a few percent on a large heap).
+   */
+  getAllocatedSize(): number {
+    this.assertNotDisposed();
+    // size_t is u32 on wasm32; read it unsigned so values above 2 GiB stay positive.
+    return this.exports.qjs_get_allocated_size() >>> 0;
   }
 
   /**
@@ -1417,9 +1462,11 @@ export class QuickJS {
   newString(str: string): JSValueHandle {
     this.assertNotDisposed();
     const { ptr, len } = this.writeString(str);
-    const resultPtr = this.exports.qjs_new_string(ptr, len);
-    this.exports.wasm_free(ptr);
-    return new JSValueHandle(this, resultPtr);
+    try {
+      return this.throwIfException(new JSValueHandle(this, this.exports.qjs_new_string(ptr, len)));
+    } finally {
+      this.exports.wasm_free(ptr);
+    }
   }
 
   /**
@@ -1438,7 +1485,7 @@ export class QuickJS {
     // Split the bigint into lo/hi 32-bit halves
     const lo = Number(val & 0xFFFFFFFFn);
     const hi = Number((val >> 32n) & 0xFFFFFFFFn);
-    return new JSValueHandle(this, this.exports.qjs_new_big_int64(lo, hi));
+    return this.throwIfException(new JSValueHandle(this, this.exports.qjs_new_big_int64(lo, hi)));
   }
 
   /**
@@ -1446,7 +1493,7 @@ export class QuickJS {
    */
   newObject(): JSValueHandle {
     this.assertNotDisposed();
-    return new JSValueHandle(this, this.exports.qjs_new_object());
+    return this.throwIfException(new JSValueHandle(this, this.exports.qjs_new_object()));
   }
 
   /**
@@ -1454,7 +1501,7 @@ export class QuickJS {
    */
   newArray(): JSValueHandle {
     this.assertNotDisposed();
-    return new JSValueHandle(this, this.exports.qjs_new_array());
+    return this.throwIfException(new JSValueHandle(this, this.exports.qjs_new_array()));
   }
 
   /**
@@ -1465,9 +1512,11 @@ export class QuickJS {
   newSymbolFor(description: string): JSValueHandle {
     this.assertNotDisposed();
     const { ptr, len } = this.writeString(description);
-    const result = new JSValueHandle(this, this.exports.qjs_new_symbol(ptr, len, 1));
-    this.exports.wasm_free(ptr);
-    return result;
+    try {
+      return this.throwIfException(new JSValueHandle(this, this.exports.qjs_new_symbol(ptr, len, 1)));
+    } finally {
+      this.exports.wasm_free(ptr);
+    }
   }
 
   /**
@@ -1478,10 +1527,12 @@ export class QuickJS {
     const bytes = data instanceof ArrayBuffer ? new Uint8Array(data) : data;
     const ptr = this.exports.wasm_malloc(bytes.length);
     if (ptr === 0) throw new Error('wasm_malloc failed');
-    new Uint8Array(this.exports.memory.buffer).set(bytes, ptr);
-    const result = new JSValueHandle(this, this.exports.qjs_new_array_buffer(ptr, bytes.length));
-    this.exports.wasm_free(ptr);
-    return result;
+    try {
+      new Uint8Array(this.exports.memory.buffer).set(bytes, ptr);
+      return this.throwIfException(new JSValueHandle(this, this.exports.qjs_new_array_buffer(ptr, bytes.length)));
+    } finally {
+      this.exports.wasm_free(ptr);
+    }
   }
 
   /**
@@ -1491,10 +1542,12 @@ export class QuickJS {
     this.assertNotDisposed();
     const ptr = this.exports.wasm_malloc(data.length);
     if (ptr === 0) throw new Error('wasm_malloc failed');
-    new Uint8Array(this.exports.memory.buffer).set(data, ptr);
-    const result = new JSValueHandle(this, this.exports.qjs_new_uint8_array(ptr, data.length));
-    this.exports.wasm_free(ptr);
-    return result;
+    try {
+      new Uint8Array(this.exports.memory.buffer).set(data, ptr);
+      return this.throwIfException(new JSValueHandle(this, this.exports.qjs_new_uint8_array(ptr, data.length)));
+    } finally {
+      this.exports.wasm_free(ptr);
+    }
   }
 
   /**
@@ -1540,12 +1593,7 @@ export class QuickJS {
     if (this.hostCallbacks.has(name)) {
       throw new Error(`Host callback with name "${name}" is already registered`);
     }
-    this.hostCallbacks.set(name, fn);
-
-    const { ptr: namePtr, len: nameLen } = this.writeString(name);
-    const resultPtr = this.exports.qjs_new_host_function(namePtr, nameLen, 0);
-    this.exports.wasm_free(namePtr);
-    return new JSValueHandle(this, resultPtr);
+    return this.newInternalFunction(name, fn);
   }
 
   /**
@@ -1695,13 +1743,7 @@ export class QuickJS {
     this.assertNotDisposed();
 
     const name = `__ephemeral:${this.nextInternalId++}`;
-    this.hostCallbacks.set(name, fn);
-
-    const { ptr: namePtr, len: nameLen } = this.writeString(name);
-    const resultPtr = this.exports.qjs_new_host_function(namePtr, nameLen, 0);
-    this.exports.wasm_free(namePtr);
-
-    const handle = new JSValueHandle(this, resultPtr);
+    const handle = this.newInternalFunction(name, fn);
     handle._onDispose = () => {
       this.hostCallbacks.delete(name);
     };
@@ -1720,17 +1762,19 @@ export class QuickJS {
   }
 
   /**
-   * Create an internal host function that bypasses the duplicate-name check.
-   * Used for ephemeral callbacks (promise settle handlers, resolvePromise, etc.)
-   * that are not intended to survive snapshot/restore.
+   * Construct and register a host function only after native success.
+   * Callers own duplicate-name checks and callback registration lifetimes.
    */
   private newInternalFunction(name: string, fn: HostFunction): JSValueHandle {
-    this.hostCallbacks.set(name, fn);
-
     const { ptr: namePtr, len: nameLen } = this.writeString(name);
-    const resultPtr = this.exports.qjs_new_host_function(namePtr, nameLen, 0);
-    this.exports.wasm_free(namePtr);
-    return new JSValueHandle(this, resultPtr);
+    try {
+      const handle = this.throwIfException(new JSValueHandle(this, this.exports.qjs_new_host_function(namePtr, nameLen, 0)));
+      // Failed construction must not retain a callback or reserve its name.
+      this.hostCallbacks.set(name, fn);
+      return handle;
+    } finally {
+      this.exports.wasm_free(namePtr);
+    }
   }
 
   /**
@@ -1744,19 +1788,20 @@ export class QuickJS {
    */
   newPromise(): Deferred {
     this.assertNotDisposed();
-    const resolveOutPtr = this.exports.wasm_malloc(4);
-    const rejectOutPtr = this.exports.wasm_malloc(4);
-
-    const promisePtr = this.exports.qjs_new_promise(resolveOutPtr, rejectOutPtr);
-
-    const view = new DataView(this.exports.memory.buffer);
-    const resolvePtr = view.getUint32(resolveOutPtr, true);
-    const rejectPtr = view.getUint32(rejectOutPtr, true);
-
-    this.exports.wasm_free(resolveOutPtr);
-    this.exports.wasm_free(rejectOutPtr);
-
-    const promiseHandle = new JSValueHandle(this, promisePtr);
+    const outPtr = this.exports.wasm_malloc(8);
+    if (!outPtr) throw new Error('Failed to allocate promise output buffer');
+    let promiseHandle: JSValueHandle;
+    let resolvePtr: number;
+    let rejectPtr: number;
+    try {
+      // Failed native creation must throw before reading or tracking resolver outputs.
+      promiseHandle = this.throwIfException(new JSValueHandle(this, this.exports.qjs_new_promise(outPtr, outPtr + 4)));
+      const view = new DataView(this.exports.memory.buffer);
+      resolvePtr = view.getUint32(outPtr, true);
+      rejectPtr = view.getUint32(outPtr + 4, true);
+    } finally {
+      this.exports.wasm_free(outPtr);
+    }
     const resolveHandle = new JSValueHandle(this, resolvePtr);
     const rejectHandle = new JSValueHandle(this, rejectPtr);
 
@@ -1764,6 +1809,10 @@ export class QuickJS {
 
     // Track resolve/reject handles so they can be freed on VM dispose
     // if the promise is never resolved/rejected
+    // Private resolvers outlive the caller's scope; only the public Promise
+    // handle remains scoped. Otherwise late settlement reads freed values.
+    vm._activeScope?.delete(resolveHandle);
+    vm._activeScope?.delete(rejectHandle);
     vm._ownedHandles.add(resolveHandle);
     vm._ownedHandles.add(rejectHandle);
 
@@ -1775,13 +1824,16 @@ export class QuickJS {
       // that calls resolve()/reject() again. Those nested calls must be no-ops
       // so they don't free the resolver that is still executing.
       resolved = true;
-      vm.callFunctionRaw(resolver, vm.undefined, value).dispose();
-      // Both functions retain the promise, including its eventual value.
-      // Once either is called, subsequent settlement attempts are no-ops.
-      vm._ownedHandles.delete(resolveHandle);
-      vm._ownedHandles.delete(rejectHandle);
-      resolveHandle.dispose();
-      rejectHandle.dispose();
+      try {
+        vm.callFunction(resolver, vm.undefined, value).dispose();
+      } finally {
+        // Both functions retain the promise. Release them even when invocation
+        // fails; the one-shot transition still forbids retrying this pair.
+        vm._ownedHandles.delete(resolveHandle);
+        vm._ownedHandles.delete(rejectHandle);
+        resolveHandle.dispose();
+        rejectHandle.dispose();
+      }
     };
 
     // Lazily-created settled promise: only attaches .then() handler when accessed
@@ -1791,20 +1843,16 @@ export class QuickJS {
       handle: promiseHandle,
       get settled(): Promise<void> {
         if (!_settled) {
-          let settledResolve: () => void;
-          _settled = new Promise<void>((res) => {
-            settledResolve = res;
-          });
-
+          vm.assertNotDisposed();
           const settleName = `__settle:${vm.nextInternalId++}`;
-          const onSettleFn = vm.newInternalFunction(settleName, () => {
-            settledResolve!();
-            vm.hostCallbacks.delete(settleName);
-            return vm.undefined;
-          });
-
-          vm.promiseThenRaw(promiseHandle, onSettleFn, onSettleFn).dispose();
-          onSettleFn.dispose();
+          const settled = vm.observePromise<void>((resolve) => {
+            using onSettleFn = vm.newInternalFunction(settleName, () => {
+              resolve();
+              return vm.undefined;
+            });
+            vm.promiseThenRaw(promiseHandle, onSettleFn, onSettleFn).dispose();
+          }, () => vm.hostCallbacks.delete(settleName));
+          _settled = settled;
         }
         return _settled;
       },
@@ -1824,55 +1872,105 @@ export class QuickJS {
    * If the handle is not a promise, it is treated as an already-fulfilled value.
    *
    * The returned host Promise resolves to `{ value: JSValueHandle }` on
-   * fulfillment or `{ error: JSValueHandle }` on rejection.
+   * fulfillment or `{ error: JSValueHandle }` on guest rejection. It rejects
+   * if the VM is disposed or its automatic host-Promise bridge fails.
    */
-  resolvePromise(promiseHandle: JSValueHandle): Promise<{ value: JSValueHandle } | { error: JSValueHandle }> {
+  resolvePromise(promiseHandle: JSValueHandle): Promise<PromiseResult> {
     this.assertNotDisposed();
 
-    // If the handle is not a promise, treat it as a fulfilled value
-    if (!this.exports.qjs_is_promise(promiseHandle.ptr)) {
-      return Promise.resolve({ value: promiseHandle.dup() });
+    const isPromise = this.exports.qjs_is_promise(promiseHandle.ptr);
+    const state = isPromise ? this.exports.qjs_promise_state(promiseHandle.ptr) : 1;
+    if (state !== 0) {
+      const value = isPromise
+        ? new JSValueHandle(this, this.exports.qjs_promise_result(promiseHandle.ptr))
+        : promiseHandle.dup();
+      this._activeScope?.delete(value);
+      const result: PromiseResult = state === 2 ? { error: value } : { value };
+      return this.hostSettlementDepth
+        ? this.observePromise<PromiseResult>(resolve => resolve(result), undefined,
+            result => ('value' in result ? result.value : result.error).dispose())
+        : Promise.resolve(result);
     }
 
-    // Check if already settled
-    const state = this.exports.qjs_promise_state(promiseHandle.ptr);
-    if (state === 1) {
-      // fulfilled
-      return Promise.resolve({ value: new JSValueHandle(this, this.exports.qjs_promise_result(promiseHandle.ptr)) });
-    } else if (state === 2) {
-      // rejected
-      return Promise.resolve({ error: new JSValueHandle(this, this.exports.qjs_promise_result(promiseHandle.ptr)) });
+    // Pending: attach a .then/.catch to get notified.
+    const id = this.nextInternalId++;
+    const fulfilledName = `__onFulfilled:${id}`;
+    const rejectedName = `__onRejected:${id}`;
+    const cleanup = () => {
+      this.hostCallbacks.delete(fulfilledName);
+      this.hostCallbacks.delete(rejectedName);
+    };
+    try {
+      return this.observePromise<PromiseResult>((resolve) => {
+        let onFulfilled: JSValueHandle | undefined;
+        let onRejected: JSValueHandle | undefined;
+        try {
+          onFulfilled = this.newInternalFunction(fulfilledName, (...args) => {
+            const value = args[0]?.dup() ?? this.undefined;
+            this._activeScope?.delete(value);
+            resolve({ value });
+            return this.undefined;
+          });
+          onRejected = this.newInternalFunction(rejectedName, (...args) => {
+            const error = args[0]?.dup() ?? this.undefined;
+            this._activeScope?.delete(error);
+            resolve({ error });
+            return this.undefined;
+          });
+          // Native subscription cannot be intercepted by guest then/species.
+          this.promiseThenRaw(promiseHandle, onFulfilled, onRejected).dispose();
+        } finally {
+          onFulfilled?.dispose();
+          onRejected?.dispose();
+        }
+      }, cleanup, result => ('value' in result ? result.value : result.error).dispose());
+    } catch (error) {
+      return Promise.reject(error);
     }
+  }
 
-    // Pending: attach a .then/.catch to get notified
-    return new Promise((hostResolve) => {
-      const id = this.nextInternalId++;
-      const fulfilledName = `__onFulfilled:${id}`;
-      const rejectedName = `__onRejected:${id}`;
-
-      const onFulfilled = this.newInternalFunction(fulfilledName, (...args) => {
-        const val = args[0]?.dup() ?? this.undefined;
-        this.hostCallbacks.delete(fulfilledName);
-        this.hostCallbacks.delete(rejectedName);
-        hostResolve({ value: val });
-        return this.undefined;
+  /** Stage host observations until the synchronous drain has finished. */
+  private observePromise<T>(subscribe: (resolve: (value: T) => void) => void,
+    cleanup: () => void = () => {}, release?: (value: T) => void): Promise<T> {
+    let resolve!: (value: T) => void;
+    let reject!: (error: unknown) => void;
+    let staged: { value: T } | undefined;
+    const promise = new Promise<T>((ok, fail) => { resolve = ok; reject = fail; });
+    const cancel = (error: unknown) => {
+      this.promiseWaiters.delete(cancel);
+      cleanup();
+      if (staged) release?.(staged.value);
+      staged = undefined;
+      // Teardown owns cancellation even when an observer was abandoned.
+      // Awaiters still reject without creating another detached host failure.
+      void promise.catch(() => {});
+      reject(error);
+    };
+    this.promiseWaiters.add(cancel);
+    try {
+      subscribe(value => {
+        staged = { value };
+        // A later job in this drain may fail after a guest callback succeeds.
+        // Keep ownership until this commit so terminal failure wins safely.
+        const commit = () => {
+          if (!this.promiseWaiters.delete(cancel)) return;
+          cleanup();
+          staged = undefined;
+          resolve(value);
+        };
+        if (this.hostSettlementDepth) queueMicrotask(commit);
+        else commit();
       });
-      const onRejected = this.newInternalFunction(rejectedName, (...args) => {
-        const val = args[0]?.dup() ?? this.undefined;
-        this.hostCallbacks.delete(fulfilledName);
-        this.hostCallbacks.delete(rejectedName);
-        hostResolve({ error: val });
-        return this.undefined;
-      });
-
-      // Subscribe via the engine-level primitive: JS_PromiseThen does not
-      // consult Promise.prototype.then or Symbol.species, so guest code
-      // that patches either cannot intercept the subscription (or run at
-      // all during it).
-      this.promiseThenRaw(promiseHandle, onFulfilled, onRejected).dispose();
-      onFulfilled.dispose();
-      onRejected.dispose();
-    });
+    } catch (error) {
+      this.promiseWaiters.delete(cancel);
+      cleanup();
+      const pending = staged as { value: T } | undefined;
+      if (pending) release?.(pending.value);
+      // No Promise escapes a failed subscription; preserve the getter's
+      // synchronous throw without leaving a detached rejected Promise.
+      throw error;
+    }
+    return promise;
   }
 
   /**
@@ -1883,7 +1981,7 @@ export class QuickJS {
    * @internal
    */
   promiseThenRaw(promise: JSValueHandle, onFulfilled: JSValueHandle, onRejected: JSValueHandle): JSValueHandle {
-    return new JSValueHandle(this, this.exports.qjs_promise_then(promise.ptr, onFulfilled.ptr, onRejected.ptr));
+    return this.throwIfException(new JSValueHandle(this, this.exports.qjs_promise_then(promise.ptr, onFulfilled.ptr, onRejected.ptr)));
   }
 
   /**
@@ -1966,13 +2064,23 @@ export class QuickJS {
    */
   setProp(obj: JSValueHandle, key: string | JSValueHandle, value: JSValueHandle): void {
     this.assertNotDisposed();
+    let status: number;
     if (typeof key === 'string') {
+      if (stringKeyNeedsValuePath(key)) {
+        using keyHandle = this.newString(key);
+        this.setProp(obj, keyHandle, value);
+        return;
+      }
       const { ptr: namePtr } = this.writeString(key);
-      this.exports.qjs_set_prop_string(obj.ptr, namePtr, value.ptr);
-      this.exports.wasm_free(namePtr);
+      try {
+        status = this.exports.qjs_set_prop_string(obj.ptr, namePtr, value.ptr);
+      } finally {
+        this.exports.wasm_free(namePtr);
+      }
     } else {
-      this.exports.qjs_set_prop_value(obj.ptr, key.ptr, value.ptr);
+      status = this.exports.qjs_set_prop_value(obj.ptr, key.ptr, value.ptr);
     }
+    if (status < 0) this.throwPendingException();
   }
 
   /**
@@ -1989,13 +2097,23 @@ export class QuickJS {
     if (descriptor?.configurable) flags |= 1; // JS_PROP_CONFIGURABLE
     if (descriptor?.writable) flags |= 2;     // JS_PROP_WRITABLE
     if (descriptor?.enumerable) flags |= 4;   // JS_PROP_ENUMERABLE
+    let status: number;
     if (typeof key === 'string') {
+      if (stringKeyNeedsValuePath(key)) {
+        using keyHandle = this.newString(key);
+        this.defineProp(obj, keyHandle, value, descriptor);
+        return;
+      }
       const { ptr: namePtr } = this.writeString(key);
-      this.exports.qjs_define_prop_string(obj.ptr, namePtr, value.ptr, flags);
-      this.exports.wasm_free(namePtr);
+      try {
+        status = this.exports.qjs_define_prop_string(obj.ptr, namePtr, value.ptr, flags);
+      } finally {
+        this.exports.wasm_free(namePtr);
+      }
     } else {
-      this.exports.qjs_define_prop_value(obj.ptr, key.ptr, value.ptr, flags);
+      status = this.exports.qjs_define_prop_value(obj.ptr, key.ptr, value.ptr, flags);
     }
+    if (status < 0) this.throwPendingException();
   }
 
   /**
@@ -2022,31 +2140,25 @@ export class QuickJS {
   newError(messageOrError: string | Error): JSValueHandle {
     this.assertNotDisposed();
     const errPtr = this.exports.qjs_new_error();
-    const errHandle = new JSValueHandle(this, errPtr);
+    const errHandle = this.throwIfException(new JSValueHandle(this, errPtr));
 
-    if (typeof messageOrError === 'string') {
-      const msgHandle = this.newString(messageOrError);
+    try {
+      using msgHandle = this.newString(typeof messageOrError === 'string' ? messageOrError : messageOrError.message);
       errHandle.setProp('message', msgHandle);
-      msgHandle.dispose();
-    } else {
-      const msgHandle = this.newString(messageOrError.message);
-      errHandle.setProp('message', msgHandle);
-      msgHandle.dispose();
-
-      if (messageOrError.name) {
-        const nameHandle = this.newString(messageOrError.name);
+      if (typeof messageOrError !== 'string' && messageOrError.name) {
+        using nameHandle = this.newString(messageOrError.name);
         errHandle.setProp('name', nameHandle);
-        nameHandle.dispose();
       }
 
-      if (messageOrError.stack) {
-        const stackHandle = this.newString(messageOrError.stack);
+      if (typeof messageOrError !== 'string' && messageOrError.stack) {
+        using stackHandle = this.newString(messageOrError.stack);
         errHandle.setProp('stack', stackHandle);
-        stackHandle.dispose();
       }
+      return errHandle;
+    } catch (err) {
+      errHandle.dispose();
+      throw err;
     }
-
-    return errHandle;
   }
 
   /**
@@ -2242,6 +2354,8 @@ export class QuickJS {
 
   /**
    * Convert a host JavaScript value to a QuickJS handle.
+   * A failure escaping asynchronous Promise settlement terminates this VM
+   * and rejects its host observers. Create a fresh VM after that failure.
    */
   hostToHandle(value: unknown): JSValueHandle {
     this.assertNotDisposed();
@@ -2264,15 +2378,43 @@ export class QuickJS {
 
     if (value instanceof Promise) {
       const deferred = this.newPromise();
-      value.then(
-        (r: unknown) => {
-          deferred.resolve(this.hostToHandle(r));
+      const settle = (result: unknown, reject: boolean): void => {
+        if (this.disposed) return;
+        this.hostSettlementDepth++;
+        try {
+          let handle: JSValueHandle;
+          try {
+            handle = this.hostToHandle(result);
+          } catch (err) {
+            if (this.disposed) return;
+            using error = this.exceptionToHandle(err);
+            deferred.reject(error);
+            this.executePendingJobs();
+            return;
+          }
+          using converted = handle;
+          if (reject) deferred.reject(converted);
+          else deferred.resolve(converted);
           this.executePendingJobs();
-        },
-        (err: unknown) => {
-          deferred.reject(this.hostToHandle(err));
-          this.executePendingJobs();
+        } catch (error) {
+          if (this.disposed) return;
+          if (this.isInterrupt(error)) {
+            // The host's interruptHandler requested this stop. As after a
+            // synchronous interrupt, the VM stays usable and later jobs stay queued.
+            error.dispose();
+            return;
+          }
+          // The resolver is one-shot and the drain is VM-wide. Retrying
+          // rejection cannot repair this failure; end its host observers.
+          this.asyncFailure = { error };
+          this.dispose();
+        } finally {
+          this.hostSettlementDepth--;
         }
+      };
+      value.then(
+        (r: unknown) => settle(r, false),
+        (err: unknown) => settle(err, true)
       );
       return deferred.handle;
     }
@@ -2296,22 +2438,38 @@ export class QuickJS {
 
     if (Array.isArray(value)) {
       const arr = this.newArray();
-      for (let i = 0; i < value.length; i++) {
-        const elemHandle = this.hostToHandle(value[i]);
-        this.exports.qjs_set_prop_uint32(arr.ptr, i, elemHandle.ptr);
-        elemHandle.dispose();
+      try {
+        for (let i = 0; i < value.length; i++) {
+          const elemHandle = this.hostToHandle(value[i]);
+          try {
+            if (this.exports.qjs_set_prop_uint32(arr.ptr, i, elemHandle.ptr) < 0) this.throwPendingException();
+          } finally {
+            elemHandle.dispose();
+          }
+        }
+        return arr;
+      } catch (err) {
+        arr.dispose();
+        throw err;
       }
-      return arr;
     }
 
     if (typeof value === 'object' && value !== null) {
       const obj = this.newObject();
-      for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
-        const valHandle = this.hostToHandle(val);
-        obj.setProp(key, valHandle);
-        valHandle.dispose();
+      try {
+        for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
+          const valHandle = this.hostToHandle(val);
+          try {
+            obj.setProp(key, valHandle);
+          } finally {
+            valHandle.dispose();
+          }
+        }
+        return obj;
+      } catch (err) {
+        obj.dispose();
+        throw err;
       }
-      return obj;
     }
 
     return this.undefined;
@@ -2358,6 +2516,11 @@ export class QuickJS {
   dispose(): void {
     if (!this.disposed) {
       this.disposed = true;
+      if (this.promiseWaiters.size) {
+        const error = this.asyncFailure ? this.asyncFailure.error : new Error('QuickJS instance has been disposed');
+        for (const cancel of this.promiseWaiters) cancel(error);
+        this.promiseWaiters.clear();
+      }
 
       // Release references so the WASM instance and its linear memory
       // can be garbage collected even if someone holds onto this QuickJS object.
@@ -2391,6 +2554,7 @@ export class QuickJS {
 
   private assertNotDisposed(): void {
     if (this.disposed) {
+      if (this.asyncFailure) throw this.asyncFailure.error;
       throw new Error('QuickJS instance has been disposed');
     }
   }
@@ -3140,14 +3304,7 @@ export class JSValueHandle {
    * Set a property by name.
    */
   setProp(name: string, value: JSValueHandle): void {
-    if (stringKeyNeedsValuePath(name)) {
-      using keyHandle = this.vm.newString(name);
-      this.vm.setProp(this, keyHandle, value);
-      return;
-    }
-    const { ptr: namePtr } = this.vm._writeString(name);
-    this.vm._getExports().qjs_set_prop_string(this.ptr, namePtr, value.ptr);
-    this.vm._getExports().wasm_free(namePtr);
+    this.vm.setProp(this, name, value);
   }
 
   /**
@@ -3159,22 +3316,7 @@ export class JSValueHandle {
    * All flags default to `false` when not specified.
    */
   defineProp(key: string | JSValueHandle, value: JSValueHandle, descriptor?: JSPropertyDescriptor): void {
-    let flags = 0;
-    if (descriptor?.configurable) flags |= 1; // JS_PROP_CONFIGURABLE
-    if (descriptor?.writable) flags |= 2;     // JS_PROP_WRITABLE
-    if (descriptor?.enumerable) flags |= 4;   // JS_PROP_ENUMERABLE
-    if (typeof key === 'string') {
-      if (stringKeyNeedsValuePath(key)) {
-        using keyHandle = this.vm.newString(key);
-        this.vm._getExports().qjs_define_prop_value(this.ptr, keyHandle.ptr, value.ptr, flags);
-        return;
-      }
-      const { ptr: namePtr } = this.vm._writeString(key);
-      this.vm._getExports().qjs_define_prop_string(this.ptr, namePtr, value.ptr, flags);
-      this.vm._getExports().wasm_free(namePtr);
-    } else {
-      this.vm._getExports().qjs_define_prop_value(this.ptr, key.ptr, value.ptr, flags);
-    }
+    this.vm.defineProp(this, key, value, descriptor);
   }
 
   /**

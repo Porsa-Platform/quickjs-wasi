@@ -326,7 +326,7 @@ vm.evalCode('Date.now()').consume(h => h.toNumber()); // 1700000001000
 
 ### Memory limits
 
-Restrict how much memory the QuickJS runtime can allocate. When exceeded, allocations fail and surface as JS exceptions:
+Restrict how much memory the QuickJS runtime can allocate. When exceeded, allocation fails with an `InternalError: out of memory` exception. Guest `try`/`catch` cannot intercept it, so it propagates to the host as a `JSException` and the VM stays usable afterwards:
 
 ```typescript
 using vm = await QuickJS.create({
@@ -334,16 +334,22 @@ using vm = await QuickJS.create({
   memoryLimit: 4 * 1024 * 1024, // 4 MB
 });
 
-vm.evalCode(`
-  try {
-    const huge = new Array(10000000).fill("x".repeat(1000));
-  } catch (e) {
-    console.log(e.message); // allocation failure
-  }
-`);
+try {
+  vm.evalCode(`
+    try {
+      const huge = new Array(10000000).fill("x".repeat(1000));
+    } catch (e) {
+      // not reached: out-of-memory errors are uncatchable in the guest
+    }
+  `);
+} catch (err) {
+  console.log((err as JSException).message); // "out of memory"
+}
 ```
 
 The limit is re-applied after `QuickJS.restore()`, so you can use a different limit for restored VMs than the original.
+
+To read how much memory the runtime has allocated, use `vm.getAllocatedSize()`: it returns the bytes counted against `memoryLimit` in constant time, so it's cheap enough to sample on every host call. `vm.getMemoryUsage()` returns a full breakdown (objects, strings, shapes, functions) but walks the whole heap, so its cost grows with heap size.
 
 ### Interrupt handler
 
@@ -699,7 +705,7 @@ lifetime is managed elsewhere.
 | Property / Method | Description |
 |--------------------|-------------|
 | `deferred.handle` | The QuickJS promise object |
-| `deferred.settled` | Host `Promise<void>` that resolves on settlement |
+| `deferred.settled` | Host `Promise<void>` that resolves on settlement, or rejects if the VM terminates first |
 | `deferred.resolve(handle)` | Resolve the promise with a QuickJS value |
 | `deferred.reject(handle)` | Reject the promise with a QuickJS value |
 
@@ -723,6 +729,23 @@ lifetime is managed elsewhere.
 | Other typed arrays | typed array | Corresponding typed array (copy) | `ArrayBuffer` (via view) |
 | `Promise` | Promise | — | QuickJS Promise (bridged via `Deferred`) |
 | Plain object | Object | `Record<string, unknown>` (recursive, own enumerable keys) | Object (recursive) |
+
+Host Promises settle their guest Promise and drain jobs automatically. Ordinary guest
+rejection still resolves `vm.resolvePromise()` to `{ error }`. If conversion cannot
+be translated to guest rejection, or settlement/draining throws, the bridge
+terminates the VM and rejects its pending host observers with the original failure.
+Successful observations commit after the synchronous drain, so a later job failure
+cannot publish an unusable success handle. Create a fresh VM after this failure.
+
+An `interruptHandler` interrupt during automatic draining is not a terminal failure.
+It stops that drain like a synchronous interrupt: the VM stays usable, observations
+already delivered still commit, and remaining jobs stay queued for the next drain.
+
+Manual disposal also rejects pending `resolvePromise()` and `deferred.settled`
+observers. Later host completions are ignored without reading their payloads.
+A terminal `JSException` retains its cached `name`, `message` and `stack`; disposal
+ends the lifetime of its guest `handle`. This does not change recovery after a
+synchronous public-API failure or successfully translated conversion failures.
 
 **Notes:**
 

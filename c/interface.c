@@ -53,9 +53,9 @@ extern int host_interrupt(void);
 /*
  * Interrupt handler trampoline: dispatches to the host_interrupt import.
  */
-static int interrupt_handler_trampoline(JSRuntime *rt, void *opaque)
+static int interrupt_handler_trampoline(JSContext *ctx, void *opaque)
 {
-    (void)rt;
+    (void)ctx;
     (void)opaque;
     return host_interrupt();
 }
@@ -184,6 +184,9 @@ static JSValue host_callback_trampoline(JSContext *ctx, JSValueConst this_val,
     /* Extract the function name from func_data[0] */
     size_t name_len;
     const char *name = JS_ToCStringLen(ctx, &name_len, func_data[0]);
+    /* Failed encoding leaves an exception, not an empty callback name. */
+    if (!name)
+        return JS_EXCEPTION;
 
     /* Heap-allocate this_val for the host */
     JSValue *this_ptr = jsvalue_to_heap(JS_DupValue(ctx, this_val));
@@ -314,7 +317,7 @@ const char *qjs_get_quickjs_version(void) {
  * refused at a SOFT limit that sits QJS_OOM_HEADROOM below the
  * configured memoryLimit. Once a refusal happens, allocations may dip
  * into the reserved headroom (up to the full memoryLimit) so that the
- * InternalError object, and the guest/host code that inspects it, can
+ * InternalError object, and the host code that inspects it, can
  * allocate. The reserve re-arms as soon as usage drops back below the
  * soft limit, and the configured memoryLimit remains a hard ceiling at
  * all times.
@@ -564,9 +567,19 @@ size_t qjs_get_gc_threshold(void) {
 }
 
 /*
+ * Bytes currently allocated by the runtime, as tracked by our malloc
+ * functions (the counter memoryLimit is enforced against). O(1), unlike
+ * qjs_compute_memory_usage, which walks the whole heap.
+ */
+__attribute__((export_name("qjs_get_allocated_size")))
+size_t qjs_get_allocated_size(void) {
+    return qjs_mem_used;
+}
+
+/*
  * Compute memory usage statistics and write them into a caller-provided
  * buffer as an array of int64_t values. The buffer must hold at least
- * QJS_MEMORY_USAGE_FIELD_COUNT int64_t values (currently 24 fields).
+ * QJS_MEMORY_USAGE_FIELD_COUNT int64_t values (currently 27 fields).
  *
  * Fields (in order):
  *   0: malloc_size       1: malloc_limit      2: memory_used_size
@@ -579,6 +592,7 @@ size_t qjs_get_gc_threshold(void) {
  *  20: c_func_count     21: array_count       22: fast_array_count
  *  23: fast_array_elements
  *  24: binary_object_count  25: binary_object_size
+ *  26: allocated_size (qjs_mem_used; see qjs_get_allocated_size)
  */
 __attribute__((export_name("qjs_compute_memory_usage")))
 void qjs_compute_memory_usage(int64_t *out) {
@@ -613,6 +627,7 @@ void qjs_compute_memory_usage(int64_t *out) {
     out[23] = s.fast_array_elements;
     out[24] = s.binary_object_count;
     out[25] = s.binary_object_size;
+    out[26] = (int64_t)qjs_mem_used;
 }
 
 __attribute__((export_name("qjs_destroy")))
@@ -933,6 +948,12 @@ int qjs_is_exception(JSValue *val) {
     return JS_IsException(*val);
 }
 
+/* Only interrupt-handler errors are uncatchable in QuickJS-NG. */
+__attribute__((export_name("qjs_is_uncatchable_error")))
+int qjs_is_uncatchable_error(JSValue *val) {
+    return JS_IsUncatchableError(*val);
+}
+
 __attribute__((export_name("qjs_is_undefined")))
 int qjs_is_undefined(JSValue *val) {
     return JS_IsUndefined(*val);
@@ -1245,10 +1266,27 @@ JSValue *qjs_call(JSValue *func, JSValue *this_val, int argc, JSValue **argv) {
  */
 __attribute__((export_name("qjs_new_host_function")))
 JSValue *qjs_new_host_function(const char *name, int name_len, int arg_count) {
+    /* Isolate new construction errors from an earlier pending exception.
+       Successful construction preserves that earlier state, including throw null. */
+    JSValue previous_exception = JS_GetException(ctx);
     JSValue name_val = JS_NewStringLen(ctx, name, name_len);
+    if (JS_IsException(name_val)) {
+        JS_FreeValue(ctx, previous_exception);
+        return jsvalue_to_heap(name_val);
+    }
     JSValue func = JS_NewCFunctionData2(ctx, host_callback_trampoline,
                                          name, arg_count, 0, 1, &name_val);
     JS_FreeValue(ctx, name_val);
+    /* Function-property initialization can leave an exception while returning
+       a function. Do not publish that partially initialized result. */
+    if (JS_HasException(ctx)) {
+        JS_FreeValue(ctx, func);
+        func = JS_EXCEPTION;
+    }
+    if (JS_IsException(func))
+        JS_FreeValue(ctx, previous_exception);
+    else
+        JS_Throw(ctx, previous_exception); /* Transfers ownership, even if uninitialized. */
     return jsvalue_to_heap(func);
 }
 
@@ -1256,11 +1294,22 @@ JSValue *qjs_new_host_function(const char *name, int name_len, int arg_count) {
 
 __attribute__((export_name("qjs_new_promise")))
 JSValue *qjs_new_promise(JSValue **resolve_out, JSValue **reject_out) {
-    JSValue resolving_funcs[2];
+    /* Early capability failures need not initialize the resolver outputs. */
+    JSValue resolving_funcs[2] = { JS_UNDEFINED, JS_UNDEFINED };
+    *resolve_out = NULL;
+    *reject_out = NULL;
+    JSValue previous_exception = JS_GetException(ctx);
     JSValue promise = JS_NewPromiseCapability(ctx, resolving_funcs);
-
-    /* Heap-allocate the resolve and reject functions and write their
-       pointers to the output locations */
+    /* Resolver-property initialization can return a promise with a fresh
+       pending exception. Release all partial ownership before publishing. */
+    if (JS_IsException(promise) || JS_HasException(ctx)) {
+        JS_FreeValue(ctx, promise);
+        JS_FreeValue(ctx, resolving_funcs[0]);
+        JS_FreeValue(ctx, resolving_funcs[1]);
+        JS_FreeValue(ctx, previous_exception);
+        return jsvalue_to_heap(JS_EXCEPTION);
+    }
+    JS_Throw(ctx, previous_exception); /* Successful creation preserves earlier state. */
     *resolve_out = jsvalue_to_heap(resolving_funcs[0]);
     *reject_out  = jsvalue_to_heap(resolving_funcs[1]);
 
