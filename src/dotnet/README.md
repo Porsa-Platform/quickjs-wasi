@@ -275,6 +275,7 @@ if (settled is JSPromiseResult.Fulfilled f)
 using var str  = vm.NewString("hello");
 using var num  = vm.NewNumber(3.14);
 using var big  = vm.NewBigInt64(9_999_999_999L);
+using var huge = vm.NewBigInt(BigInteger.Pow(2, 100)); // System.Numerics.BigInteger, any size, exact
 using var sym  = vm.NewSymbol("mySymbol", isGlobal: false);
 using var gsym = vm.NewSymbol("shared",   isGlobal: true); // Symbol.for("shared")
 
@@ -316,6 +317,10 @@ Console.WriteLine(vm.Exports.GetBool(z.Ptr) != 0); // True
 // BigInt
 using var bigVal = vm.Eval("9007199254740993n");
 Console.WriteLine(bigVal.ToInt64());      // 9007199254740993
+
+// BigInt of any size (ToInt64 wraps outside the 64-bit range)
+using var wide = vm.Eval("2n ** 100n");
+BigInteger exact = wide.ToBigInteger();   // 1267650600228229401496703205376
 
 // ArrayBuffer / Uint8Array
 using var buf = vm.Eval("new Uint8Array([10, 20, 30]).buffer");
@@ -748,7 +753,7 @@ using var exc = vm.GetException();
 | `boolean`                   | `bool`                                 |
 | `number`                    | `double`                               |
 | `string`                    | `string`                               |
-| `bigint`                    | `long`                                 |
+| `bigint`                    | `long`, or `BigInteger` beyond 64 bits |
 | `symbol` (global)           | `JsSymbol` record                      |
 | `symbol` (local)            | `QuickJs.Undefined`                    |
 | `ArrayBuffer` / typed array | `byte[]`                               |
@@ -780,6 +785,7 @@ using var h3 = vm.HostToHandle(42.0);              // JS number
 using var h4 = vm.HostToHandle("hello");           // JS string
 using var h5 = vm.HostToHandle(true);              // JS boolean
 using var h6 = vm.HostToHandle(9999999999L);       // JS BigInt
+using var h6b = vm.HostToHandle(BigInteger.Pow(2, 100)); // JS BigInt, exact
 using var h7 = vm.HostToHandle(new byte[]{1,2,3}); // JS ArrayBuffer
 
 // Arrays and dictionaries become JS arrays/objects
@@ -816,6 +822,16 @@ catch (JSException ex) when (ex.Name == "InternalError")
     Console.WriteLine("OOM: " + ex.Message);
 }
 ```
+
+Out-of-memory errors are **uncatchable by guest code** (quickjs-ng 0.18): guest `catch`/`finally`
+blocks are skipped and the error always reaches the host as a `JSException`, leaving the VM usable.
+Host-side construction (`NewString`, `NewObject`, `NewError`, `HostToHandle`, `NewHostFunction`,
+`NewPromise`, …) also throws a `JSException` when the guest runs out of memory, instead of
+returning an exception handle; partially built values are released.
+
+To sample memory cheaply, `vm.GetAllocatedSize()` returns the bytes the runtime has allocated, the
+value `MemoryLimit` is enforced against. It is constant-time, unlike `GetMemoryUsage()`, which walks
+the whole heap; `MemoryUsage.AllocatedSize` reports the same value.
 
 ### 13.2 Stack size
 

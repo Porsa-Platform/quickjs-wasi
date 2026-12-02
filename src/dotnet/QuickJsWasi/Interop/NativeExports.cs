@@ -72,11 +72,14 @@ internal sealed class NativeExports
     public int GetFalse() => Convert.ToInt32(Call("qjs_get_false")!);
     public int NewBigInt64(int lo, int hi) => Convert.ToInt32(Call("qjs_new_big_int64", lo, hi)!);
     public int GetBigInt64(int valuePtr, int loOutPtr, int hiOutPtr) => Convert.ToInt32(Call("qjs_get_big_int64", valuePtr, loOutPtr, hiOutPtr)!);
+    public int NewBigIntBytes(int bytesPtr, int length) => Convert.ToInt32(Call("qjs_new_big_int_bytes", bytesPtr, length)!);
+    public int GetBigIntBytes(int valuePtr, int lenOutPtr) => Convert.ToInt32(Call("qjs_get_big_int_bytes", valuePtr, lenOutPtr)!);
     public double GetFloat64(int valuePtr) => Convert.ToDouble(Call("qjs_get_float64", valuePtr)!);
     public int GetString(int valuePtr) => Convert.ToInt32(Call("qjs_get_string", valuePtr)!);
     public void FreeCString(int ptr) => Call("qjs_free_cstring", ptr);
     public int TypeOf(int valuePtr) => Convert.ToInt32(Call("qjs_typeof", valuePtr)!);
     public int IsException(int valuePtr) => Convert.ToInt32(Call("qjs_is_exception", valuePtr)!);
+    public int IsUncatchableError(int valuePtr) => Convert.ToInt32(Call("qjs_is_uncatchable_error", valuePtr)!);
     public int IsUndefined(int valuePtr) => Convert.ToInt32(Call("qjs_is_undefined", valuePtr)!);
     public int IsNull(int valuePtr) => Convert.ToInt32(Call("qjs_is_null", valuePtr)!);
     public int IsBool(int valuePtr) => Convert.ToInt32(Call("qjs_is_bool", valuePtr)!);
@@ -147,6 +150,8 @@ internal sealed class NativeExports
     public void RunGc() => Call("qjs_run_gc");
     public void SetGcThreshold(int value) => Call("qjs_set_gc_threshold", value);
     public int GetGcThreshold() => Convert.ToInt32(Call("qjs_get_gc_threshold")!);
+    /// <summary><c>size_t</c> is 32-bit on wasm32: read it unsigned so values above 2 GiB stay positive.</summary>
+    public uint GetAllocatedSize() => unchecked((uint)Convert.ToInt32(Call("qjs_get_allocated_size")!));
     public void ComputeMemoryUsage(int outPtr) => Call("qjs_compute_memory_usage", outPtr);
     public int GetRuntimePtr() => Convert.ToInt32(Call("qjs_get_runtime_ptr")!);
     public int GetContextPtr() => Convert.ToInt32(Call("qjs_get_context_ptr")!);

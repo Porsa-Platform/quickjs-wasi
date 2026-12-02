@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Numerics;
 using System.Text;
 using QuickJsWasi.Interop;
 using Wasmtime;
@@ -264,9 +265,7 @@ public sealed class QuickJs : IDisposable
                 }
                 catch (Exception ex)
                 {
-                    using var err = NewError(ex);
-                    Exports.Throw(err.Ptr);
-                    return 0;
+                    return ThrowHostException(ex);
                 }
             }));
 
@@ -287,9 +286,7 @@ public sealed class QuickJs : IDisposable
                 }
                 catch (Exception ex)
                 {
-                    using var err = NewError(ex);
-                    Exports.Throw(err.Ptr);
-                    return 0;
+                    return ThrowHostException(ex);
                 }
             }));
 
@@ -412,9 +409,71 @@ public sealed class QuickJs : IDisposable
     {
         if (result < 0)
         {
-            throw new JSException(GetException());
+            throw PendingException();
         }
     }
+
+    /// <summary>
+    /// Take the pending guest exception as a <see cref="JSException"/>. Its handle outlives a
+    /// <see cref="WithScope{T}"/> that unwinds while propagating it, so the caller can still read it.
+    /// </summary>
+    internal JSException PendingException()
+    {
+        var exception = GetException();
+        _activeScope?.Remove(exception);
+        return new JSException(exception);
+    }
+
+    /// <summary>Throw the pending guest exception if <paramref name="handle"/> is the exception sentinel; otherwise return it.</summary>
+    internal JSValueHandle ThrowIfException(JSValueHandle handle)
+    {
+        if (!handle.IsException)
+        {
+            return handle;
+        }
+
+        handle.Dispose();
+        throw PendingException();
+    }
+
+    /// <summary>
+    /// The guest value to throw for a host failure. A live <see cref="JSException"/> of this VM
+    /// forwards its original guest value (duplicated, so the caller's handle stays usable);
+    /// anything else, including a <see cref="JSException"/> whose handle was disposed, becomes a
+    /// new guest <c>Error</c> built from its cached fields.
+    /// </summary>
+    internal JSValueHandle ExceptionToHandle(Exception error)
+    {
+        if (error is JSException js && js.Handle.Vm == this && !js.Handle.Disposed)
+        {
+            return js.Handle.Dup();
+        }
+
+        try
+        {
+            return NewError(error);
+        }
+        catch (JSException conversionError) when (conversionError.Handle.Vm == this)
+        {
+            // Translating the host error can itself exhaust the memory limit. Forward that
+            // native exception instead of allocating another Error.
+            return conversionError.Handle;
+        }
+    }
+
+    /// <summary>
+    /// Make <paramref name="error"/> the pending guest exception and return the <c>NULL</c> a
+    /// host import returns to tell its C caller that it threw.
+    /// </summary>
+    internal int ThrowHostException(Exception error)
+    {
+        using var value = ExceptionToHandle(error);
+        ThrowIntoGuest(value);
+        return 0;
+    }
+
+    /// <summary><c>qjs_throw</c> returns a heap-boxed exception sentinel, which is freed here.</summary>
+    internal void ThrowIntoGuest(JSValueHandle value) => Exports.FreeValue(Exports.Throw(value.Ptr));
 
     internal JSValueHandle CallFunctionRaw(JSValueHandle func, JSValueHandle thisValue, params JSValueHandle[] args)
     {
@@ -440,9 +499,6 @@ public sealed class QuickJs : IDisposable
             }
         }
     }
-
-    private JSValueHandle ThrowIfException(JSValueHandle handle)
-        => handle.IsException ? throw new JSException(GetException()) : handle;
 
     public JSValueHandle Eval(string code, string filename = "<eval>", int flags = 0)
     {
@@ -471,7 +527,7 @@ public sealed class QuickJs : IDisposable
             var bufferPtr = Exports.Compile(codePtr.Ptr, codePtr.Length, filePtr.Ptr, evalFlags, writeFlags, outLenPtr);
             if (bufferPtr == 0)
             {
-                throw new JSException(GetException());
+                throw PendingException();
             }
 
             try
@@ -533,7 +589,7 @@ public sealed class QuickJs : IDisposable
             var result = Exports.ExecutePendingJob();
             if (result < 0)
             {
-                throw new JSException(GetException());
+                throw PendingException();
             }
 
             count++;
@@ -603,6 +659,11 @@ public sealed class QuickJs : IDisposable
     /// and must dispose it.
     /// </para>
     /// <para>
+    /// The task faults with <see cref="ObjectDisposedException"/> if the VM is disposed
+    /// before the promise settles, and with the setup failure if subscribing fails.
+    /// The result handle is not tracked by an enclosing <see cref="WithScope{T}"/>.
+    /// </para>
+    /// <para>
     /// <b>Important:</b> You must call <see cref="ExecutePendingJobs"/> after setting up
     /// any promises to pump the microtask queue. The task will complete only after the
     /// promise has settled.
@@ -613,51 +674,132 @@ public sealed class QuickJs : IDisposable
         ThrowIfDisposed();
         ArgumentNullException.ThrowIfNull(promise);
 
-        if (!promise.IsPromise)
+        // A non-promise is an already-fulfilled value.
+        var isPromise = promise.IsPromise;
+        var state = isPromise ? Exports.PromiseState(promise.Ptr) : 1;
+        if (state != 0)
         {
-            return Task.FromResult<JSPromiseResult>(new JSPromiseResult.Fulfilled(promise.Dup()));
-        }
-
-        // Check if already settled
-        var state = Exports.PromiseState(promise.Ptr);
-        if (state == 1) // fulfilled
-        {
-            return Task.FromResult<JSPromiseResult>(new JSPromiseResult.Fulfilled(new JSValueHandle(this, Exports.PromiseResult(promise.Ptr))));
-        }
-        else if (state == 2) // rejected
-        {
-            return Task.FromResult<JSPromiseResult>(new JSPromiseResult.Rejected(new JSValueHandle(this, Exports.PromiseResult(promise.Ptr))));
+            var value = isPromise ? new JSValueHandle(this, Exports.PromiseResult(promise.Ptr)) : promise.Dup();
+            // The caller owns the result, even when it observes it from inside a scope.
+            _activeScope?.Remove(value);
+            return Task.FromResult<JSPromiseResult>(state == 2 ? new JSPromiseResult.Rejected(value) : new JSPromiseResult.Fulfilled(value));
         }
 
         // Pending — attach internal .then/.catch callbacks to get notified
-        var tcs = new TaskCompletionSource<JSPromiseResult>(TaskCreationOptions.RunContinuationsAsynchronously);
         var id = _nextInternalId++;
         var fulfilledName = $"__onFulfilled:{id}";
         var rejectedName = $"__onRejected:{id}";
-
-        using var onFulfilled = NewInternalFunction(fulfilledName, (_, args) =>
+        void Cleanup()
         {
-            var val = args.Count > 0 ? args[0].Dup() : UndefinedValue;
             _hostCallbacks.Remove(fulfilledName);
             _hostCallbacks.Remove(rejectedName);
-            tcs.TrySetResult(new JSPromiseResult.Fulfilled(val));
-            return UndefinedValue;
-        });
-        using var onRejected = NewInternalFunction(rejectedName, (_, args) =>
+        }
+
+        var observer = ObservePromise<JSPromiseResult>(Cleanup, static result =>
+            (result is JSPromiseResult.Fulfilled f ? f.Value : ((JSPromiseResult.Rejected)result).Error).Dispose());
+        JSValueHandle? onFulfilled = null;
+        JSValueHandle? onRejected = null;
+        try
         {
-            var val = args.Count > 0 ? args[0].Dup() : UndefinedValue;
-            _hostCallbacks.Remove(fulfilledName);
-            _hostCallbacks.Remove(rejectedName);
-            tcs.TrySetResult(new JSPromiseResult.Rejected(val));
+            onFulfilled = NewInternalFunction(fulfilledName, (_, args) =>
+            {
+                observer.Complete(new JSPromiseResult.Fulfilled(DetachedArgument(args)));
+                return UndefinedValue;
+            });
+            onRejected = NewInternalFunction(rejectedName, (_, args) =>
+            {
+                observer.Complete(new JSPromiseResult.Rejected(DetachedArgument(args)));
+                return UndefinedValue;
+            });
+
+            // Subscribe via the engine-level primitive: JS_PromiseThen does not consult
+            // Promise.prototype.then or Symbol.species, so guest code that patches either
+            // cannot intercept the subscription (or run at all during it).
+            PromiseThenRaw(promise, onFulfilled, onRejected).Dispose();
+        }
+        catch (Exception ex)
+        {
+            // Roll back a partial subscription: no callback stays registered.
+            observer.Abandon();
+            return Task.FromException<JSPromiseResult>(ex);
+        }
+        finally
+        {
+            onFulfilled?.Dispose();
+            onRejected?.Dispose();
+        }
+
+        return observer.Task;
+    }
+
+    /// <summary>An owned copy of a callback's first argument, outside any enclosing scope.</summary>
+    private JSValueHandle DetachedArgument(IReadOnlyList<JSValueHandle> args)
+    {
+        if (args.Count == 0)
+        {
             return UndefinedValue;
-        });
+        }
 
-        // Subscribe via the engine-level primitive: JS_PromiseThen does not consult
-        // Promise.prototype.then or Symbol.species, so guest code that patches either
-        // cannot intercept the subscription (or run at all during it).
-        PromiseThenRaw(promise, onFulfilled, onRejected).Dispose();
+        var value = args[0].Dup();
+        _activeScope?.Remove(value);
+        return value;
+    }
 
-        return tcs.Task;
+    /// <summary>
+    /// A host task observing a guest promise. The VM cancels every observer still pending
+    /// when it is disposed, so awaiting one never hangs on a dead VM.
+    /// </summary>
+    internal sealed class PromiseObserver<T>
+    {
+        private readonly QuickJs _vm;
+        private readonly TaskCompletionSource<T> _tcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly Action _cleanup;
+        private readonly Action<T>? _release;
+
+        internal PromiseObserver(QuickJs vm, Action cleanup, Action<T>? release)
+        {
+            _vm = vm;
+            _cleanup = cleanup;
+            _release = release;
+        }
+
+        public Task<T> Task => _tcs.Task;
+
+        /// <summary>Complete with <paramref name="value"/>; a value arriving after cancellation is released.</summary>
+        public void Complete(T value)
+        {
+            if (!_vm._promiseObservers.Remove(Cancel))
+            {
+                _release?.Invoke(value);
+                return;
+            }
+
+            _cleanup();
+            _tcs.TrySetResult(value);
+        }
+
+        /// <summary>Withdraw an observer whose subscription failed: nothing is published.</summary>
+        public void Abandon()
+        {
+            _vm._promiseObservers.Remove(Cancel);
+            _cleanup();
+        }
+
+        internal void Cancel(Exception error)
+        {
+            _cleanup();
+            _tcs.TrySetException(error);
+        }
+    }
+
+    /// <summary>Pending promise observers, cancelled by <see cref="Dispose"/>.</summary>
+    private readonly HashSet<Action<Exception>> _promiseObservers = new();
+
+    internal PromiseObserver<T> ObservePromise<T>(Action cleanup, Action<T>? release = null)
+    {
+        var observer = new PromiseObserver<T>(this, cleanup, release);
+        _promiseObservers.Add(observer.Cancel);
+        return observer;
     }
 
     /// <summary>
@@ -666,25 +808,27 @@ public sealed class QuickJs : IDisposable
     /// <c>Symbol.species</c>). Returns the chained promise; the handler handles are
     /// borrowed, so the caller still owns and disposes them.
     /// </summary>
+    /// <exception cref="JSException">Subscription failed (e.g. <paramref name="promise"/> is not a promise).</exception>
     internal JSValueHandle PromiseThenRaw(JSValueHandle promise, JSValueHandle onFulfilled, JSValueHandle onRejected)
-        => new(this, Exports.PromiseThen(promise.Ptr, onFulfilled.Ptr, onRejected.Ptr));
+        => ThrowIfException(new JSValueHandle(this, Exports.PromiseThen(promise.Ptr, onFulfilled.Ptr, onRejected.Ptr)));
 
-    /// <summary>
-    /// Create a host function registered under an internal name. Unlike
-    /// <see cref="NewEphemeralFunction(HostFunction)"/>, disposing the handle does not
-    /// unregister the callback: the callback removes its own registration when it runs.
-    /// </summary>
     internal int NextInternalId() => _nextInternalId++;
 
     internal void UnregisterInternalCallback(string name) => _hostCallbacks.Remove(name);
 
-    internal JSValueHandle NewInternalFunction(string name, HostFunction fn)
+    /// <summary>
+    /// Construct a host function, then register <paramref name="fn"/> under <paramref name="name"/>.
+    /// A failed construction throws without registering the callback or reserving the name.
+    /// Callers own duplicate-name checks and the registration's lifetime.
+    /// </summary>
+    internal JSValueHandle NewInternalFunction(string name, HostFunction fn, int argCount = 0)
     {
-        _hostCallbacks[name] = fn;
         var written = WriteString(name);
         try
         {
-            return new JSValueHandle(this, Exports.NewHostFunction(written.Ptr, written.Length, 0));
+            var handle = ThrowIfException(new JSValueHandle(this, Exports.NewHostFunction(written.Ptr, written.Length, argCount)));
+            _hostCallbacks[name] = fn;
+            return handle;
         }
         finally
         {
@@ -716,7 +860,7 @@ public sealed class QuickJs : IDisposable
         var written = WriteString(value);
         try
         {
-            return new JSValueHandle(this, Exports.NewString(written.Ptr, written.Length));
+            return ThrowIfException(new JSValueHandle(this, Exports.NewString(written.Ptr, written.Length)));
         }
         finally
         {
@@ -725,9 +869,40 @@ public sealed class QuickJs : IDisposable
     }
 
     public JSValueHandle NewNumber(double value) => new(this, LiveExports.NewNumber(value));
-    public JSValueHandle NewObject() => new(this, LiveExports.NewObject());
-    public JSValueHandle NewArray() => new(this, LiveExports.NewArray());
-    public JSValueHandle NewBigInt64(long value) => new(this, LiveExports.NewBigInt64(unchecked((int)value), unchecked((int)(value >> 32))));
+    public JSValueHandle NewObject() => ThrowIfException(new JSValueHandle(this, LiveExports.NewObject()));
+    public JSValueHandle NewArray() => ThrowIfException(new JSValueHandle(this, LiveExports.NewArray()));
+
+    /// <summary>Create a BigInt from a signed 64-bit integer. Use <see cref="NewBigInt"/> for any size.</summary>
+    public JSValueHandle NewBigInt64(long value)
+        => ThrowIfException(new JSValueHandle(this, LiveExports.NewBigInt64(unchecked((int)value), unchecked((int)(value >> 32)))));
+
+    /// <summary>
+    /// Create a BigInt of any size, exactly. Values outside the signed 64-bit range are
+    /// transferred as two's complement bytes, without running guest code.
+    /// </summary>
+    /// <exception cref="JSException">The value exceeds the engine's BigInt limit (a <c>RangeError</c>).</exception>
+    public JSValueHandle NewBigInt(BigInteger value)
+    {
+        if (value >= long.MinValue && value <= long.MaxValue)
+        {
+            return NewBigInt64((long)value);
+        }
+
+        ThrowIfDisposed();
+        // Minimal little-endian two's complement, the layout qjs_new_big_int_bytes expects.
+        var bytes = value.ToByteArray();
+        var ptr = Exports.WasmMalloc(bytes.Length);
+        if (ptr == 0) throw new InvalidOperationException("wasm_malloc failed.");
+        try
+        {
+            WasmMemoryAccessor.WriteBytes(Exports.Memory, ptr, bytes);
+            return ThrowIfException(new JSValueHandle(this, Exports.NewBigIntBytes(ptr, bytes.Length)));
+        }
+        finally
+        {
+            Exports.WasmFree(ptr);
+        }
+    }
 
     public JSValueHandle NewSymbol(string description, bool isGlobal)
     {
@@ -735,7 +910,7 @@ public sealed class QuickJs : IDisposable
         var written = WriteString(description);
         try
         {
-            return new JSValueHandle(this, Exports.NewSymbol(written.Ptr, written.Length, isGlobal ? 1 : 0));
+            return ThrowIfException(new JSValueHandle(this, Exports.NewSymbol(written.Ptr, written.Length, isGlobal ? 1 : 0)));
         }
         finally
         {
@@ -746,11 +921,11 @@ public sealed class QuickJs : IDisposable
     public JSValueHandle NewArrayBuffer(ReadOnlySpan<byte> data)
     {
         ThrowIfDisposed();
-        var ptr = Exports.WasmMalloc(data.Length);
+        var ptr = WasmMallocChecked(data.Length);
         try
         {
             WasmMemoryAccessor.WriteBytes(Exports.Memory, ptr, data);
-            return new JSValueHandle(this, Exports.NewArrayBuffer(ptr, data.Length));
+            return ThrowIfException(new JSValueHandle(this, Exports.NewArrayBuffer(ptr, data.Length)));
         }
         finally
         {
@@ -761,11 +936,11 @@ public sealed class QuickJs : IDisposable
     public JSValueHandle NewUInt8Array(ReadOnlySpan<byte> data)
     {
         ThrowIfDisposed();
-        var ptr = Exports.WasmMalloc(data.Length);
+        var ptr = WasmMallocChecked(data.Length);
         try
         {
             WasmMemoryAccessor.WriteBytes(Exports.Memory, ptr, data);
-            return new JSValueHandle(this, Exports.NewUInt8Array(ptr, data.Length));
+            return ThrowIfException(new JSValueHandle(this, Exports.NewUInt8Array(ptr, data.Length)));
         }
         finally
         {
@@ -773,6 +948,14 @@ public sealed class QuickJs : IDisposable
         }
     }
 
+    private int WasmMallocChecked(int size)
+    {
+        var ptr = Exports.WasmMalloc(size);
+        if (ptr == 0 && size > 0) throw new InvalidOperationException("wasm_malloc failed.");
+        return ptr;
+    }
+
+    /// <exception cref="JSException">Constructing the guest function failed (e.g. out of memory). The name stays unregistered.</exception>
     public JSValueHandle NewHostFunction(string name, HostFunction callback, int argCount = 0)
     {
         ThrowIfDisposed();
@@ -783,16 +966,7 @@ public sealed class QuickJs : IDisposable
             throw new InvalidOperationException($"A host callback named '{name}' is already registered.");
         }
 
-        _hostCallbacks[name] = callback;
-        var written = WriteString(name);
-        try
-        {
-            return new JSValueHandle(this, Exports.NewHostFunction(written.Ptr, written.Length, argCount));
-        }
-        finally
-        {
-            Exports.WasmFree(written.Ptr);
-        }
+        return NewInternalFunction(name, callback, argCount);
     }
 
     /// <summary>
@@ -811,43 +985,75 @@ public sealed class QuickJs : IDisposable
     public JSValueHandle NewHostFunction(string name, AsyncHostFunction callback, int argCount = 0)
         => NewHostFunction(name, WrapAsyncHostFunction(callback), argCount);
 
+    /// <summary>
+    /// Create a guest promise and its resolver pair. Only <see cref="Deferred.Handle"/> is
+    /// tracked by an enclosing <see cref="WithScope{T}"/>: the private resolvers outlive the
+    /// scope, so the promise can still be settled after it closes.
+    /// </summary>
+    /// <exception cref="JSException">Constructing the promise failed (e.g. out of memory).</exception>
     public Deferred NewPromise()
     {
         ThrowIfDisposed();
-        var resolveOutPtr = Exports.WasmMalloc(4);
-        var rejectOutPtr = Exports.WasmMalloc(4);
+        var outPtr = Exports.WasmMalloc(8);
+        if (outPtr == 0) throw new InvalidOperationException("Failed to allocate promise output buffer.");
+        JSValueHandle promise;
+        int resolvePtr, rejectPtr;
         try
         {
-            var promisePtr = Exports.NewPromise(resolveOutPtr, rejectOutPtr);
-            var resolvePtr = WasmMemoryAccessor.ReadInt32(Exports.Memory, resolveOutPtr);
-            var rejectPtr = WasmMemoryAccessor.ReadInt32(Exports.Memory, rejectOutPtr);
-            return new Deferred(this, new JSValueHandle(this, promisePtr), new JSValueHandle(this, resolvePtr), new JSValueHandle(this, rejectPtr));
+            // A failed construction throws before its resolver outputs are read or owned.
+            promise = ThrowIfException(new JSValueHandle(this, Exports.NewPromise(outPtr, outPtr + 4)));
+            resolvePtr = WasmMemoryAccessor.ReadInt32(Exports.Memory, outPtr);
+            rejectPtr = WasmMemoryAccessor.ReadInt32(Exports.Memory, outPtr + 4);
         }
         finally
         {
-            Exports.WasmFree(resolveOutPtr);
-            Exports.WasmFree(rejectOutPtr);
+            Exports.WasmFree(outPtr);
         }
+
+        var resolve = new JSValueHandle(this, resolvePtr);
+        var reject = new JSValueHandle(this, rejectPtr);
+        _activeScope?.Remove(resolve);
+        _activeScope?.Remove(reject);
+        return new Deferred(this, promise, resolve, reject);
     }
 
+    /// <summary>
+    /// Create a guest <c>Error</c> from a host exception. <c>name</c> is the .NET type name,
+    /// or the guest error name for a <see cref="JSException"/>.
+    /// </summary>
+    /// <exception cref="JSException">Building the error failed (e.g. out of memory); nothing is leaked.</exception>
     public JSValueHandle NewError(Exception error)
     {
         ThrowIfDisposed();
         ArgumentNullException.ThrowIfNull(error);
-        var handle = new JSValueHandle(this, Exports.NewError());
-        using var message = NewString(error.Message);
-        handle.SetProp("message", message);
-        if (!string.IsNullOrEmpty(error.GetType().Name))
+        var handle = ThrowIfException(new JSValueHandle(this, Exports.NewError()));
+        try
         {
-            using var name = NewString(error.GetType().Name);
-            handle.SetProp("name", name);
+            using (var message = NewString(error.Message))
+            {
+                handle.SetProp("message", message);
+            }
+
+            var errorName = error is JSException js ? js.Name : error.GetType().Name;
+            if (!string.IsNullOrEmpty(errorName))
+            {
+                using var name = NewString(errorName);
+                handle.SetProp("name", name);
+            }
+
+            if (!string.IsNullOrEmpty(error.StackTrace))
+            {
+                using var stack = NewString(error.StackTrace);
+                handle.SetProp("stack", stack);
+            }
+
+            return handle;
         }
-        if (!string.IsNullOrEmpty(error.StackTrace))
+        catch
         {
-            using var stack = NewString(error.StackTrace);
-            handle.SetProp("stack", stack);
+            handle.Dispose();
+            throw;
         }
-        return handle;
     }
 
     public JSValueHandle NewError(string message) => NewError(new Exception(message));
@@ -965,13 +1171,7 @@ public sealed class QuickJs : IDisposable
         ArgumentNullException.ThrowIfNull(fn);
 
         var name = $"__ephemeral:{_nextInternalId++}";
-        _hostCallbacks[name] = fn;
-
-        var written = WriteString(name);
-        var resultPtr = Exports.NewHostFunction(written.Ptr, written.Length, 0);
-        Exports.WasmFree(written.Ptr);
-
-        var handle = new JSValueHandle(this, resultPtr);
+        var handle = NewInternalFunction(name, fn);
         handle._onDispose = () =>
         {
             if (!_disposed) _hostCallbacks.Remove(name);
@@ -1052,8 +1252,7 @@ public sealed class QuickJs : IDisposable
     public MemoryUsage GetMemoryUsage()
     {
         ThrowIfDisposed();
-        // Allocate a buffer for 26 int64 fields (26 * 8 = 208 bytes)
-        const int fieldCount = 26;
+        const int fieldCount = 27;
         var bufPtr = Exports.WasmMalloc(fieldCount * 8);
         try
         {
@@ -1088,6 +1287,7 @@ public sealed class QuickJs : IDisposable
                 FastArrayElements = ReadI64(23),
                 BinaryObjectCount = ReadI64(24),
                 BinaryObjectSize = ReadI64(25),
+                AllocatedSize = ReadI64(26),
             };
         }
         finally
@@ -1095,6 +1295,23 @@ public sealed class QuickJs : IDisposable
             Exports.WasmFree(bufPtr);
         }
     }
+
+    /// <summary>
+    /// Bytes currently allocated from WASM linear memory by the QuickJS runtime: the value
+    /// <see cref="QuickJsOptions.MemoryLimit"/> is enforced against.
+    ///
+    /// <para>
+    /// Constant-time: it reads a counter updated on every allocation and free, so it suits
+    /// frequent sampling (for example, on every host call). <see cref="GetMemoryUsage"/> walks
+    /// the whole heap, so its cost grows with heap size.
+    /// </para>
+    /// <para>
+    /// This is not <see cref="MemoryUsage.MallocSize"/>, which counts the bytes QuickJS hands
+    /// out: this value also counts allocator rounding and partially filled small-object arenas,
+    /// so the two differ slightly (typically by a few percent on a large heap).
+    /// </para>
+    /// </summary>
+    public long GetAllocatedSize() => LiveExports.GetAllocatedSize();
 
     public string TypeOf(JSValueHandle handle)
     {
@@ -1120,6 +1337,19 @@ public sealed class QuickJs : IDisposable
 
         _disposed = true;
         _activeScope = null;
+
+        // Host tasks observing guest promises can no longer complete: fault them instead of
+        // leaving their awaiters hanging.
+        if (_promiseObservers.Count > 0)
+        {
+            var observers = _promiseObservers.ToArray();
+            _promiseObservers.Clear();
+            var disposed = new ObjectDisposedException(nameof(QuickJs));
+            foreach (var cancel in observers)
+            {
+                cancel(disposed);
+            }
+        }
 
         // NB: Do NOT call Exports.Destroy() here. The C-side qjs_destroy calls
         // JS_FreeContext which leaves the runtime with a non-empty gc_obj_list.
@@ -1243,6 +1473,12 @@ public sealed class QuickJs : IDisposable
         return deferred.Handle;
     }
 
+    /// <summary>
+    /// Settle a bridged promise from its completed task. A result that cannot be converted
+    /// (for example, one that exhausts the memory limit) rejects the guest promise with that
+    /// failure rather than leaving it pending. A failure of the resolver itself propagates to
+    /// the caller of <see cref="ExecutePendingJobs"/>.
+    /// </summary>
     private void CompleteDeferredFromTask(Task task, Deferred deferred)
     {
         if (_disposed)
@@ -1250,36 +1486,49 @@ public sealed class QuickJs : IDisposable
             return;
         }
 
+        JSValueHandle outcome;
+        bool reject;
+        try
+        {
+            (outcome, reject) = ConvertTaskOutcome(task);
+        }
+        catch (Exception ex)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            (outcome, reject) = (ExceptionToHandle(ex), true);
+        }
+
+        using (outcome)
+        {
+            if (reject)
+            {
+                deferred.Reject(outcome);
+            }
+            else
+            {
+                deferred.Resolve(outcome);
+            }
+        }
+    }
+
+    private (JSValueHandle Value, bool Reject) ConvertTaskOutcome(Task task)
+    {
         if (task.IsCanceled)
         {
-            using var canceled = NewError(new TaskCanceledException(task));
-            deferred.Reject(canceled);
-            return;
+            return (NewError(new TaskCanceledException(task)), true);
         }
 
         if (task.IsFaulted)
         {
-            var exception = task.Exception?.InnerException ?? task.Exception!;
-            if (exception is JSException jsException)
-            {
-                using var guestError = jsException.Handle.Dup();
-                deferred.Reject(guestError);
-                return;
-            }
-
-            using var hostError = NewError(exception);
-            deferred.Reject(hostError);
-            return;
+            // A JSException of this VM rejects with its original guest value.
+            return (ExceptionToHandle(task.Exception?.InnerException ?? task.Exception!), true);
         }
 
-        if (TryGetTaskResult(task, out var result))
-        {
-            using var resolved = HostToHandle(result);
-            deferred.Resolve(resolved);
-            return;
-        }
-
-        deferred.Resolve(UndefinedValue);
+        return TryGetTaskResult(task, out var result) ? (HostToHandle(result), false) : (UndefinedValue, false);
     }
 
     private static bool TryGetTaskResult(Task task, out object? result)

@@ -24,12 +24,10 @@ internal sealed class HostCallDispatcher
             // Silently returning undefined masked real bugs — a snapshot-restored VM
             // calling a host function never re-registered would return undefined
             // instead of failing loud.
-            using var err = _vm.NewError(
+            return _vm.ThrowHostException(new Exception(
                 $"Host callback \"{name}\" is not registered: it was unregistered, " +
                 "its ephemeral function handle was disposed, or it was never " +
-                "re-registered after a snapshot restore.");
-            _vm.Exports.Throw(err.Ptr);
-            return 0;
+                "re-registered after a snapshot restore."));
         }
 
         using var thisHandle = new JSValueHandle(_vm, thisPtr, ownsValue: false, isBorrowed: true);
@@ -45,16 +43,12 @@ internal sealed class HostCallDispatcher
             var result = callback(thisHandle, args);
             return _vm.Exports.DupValue((result ?? _vm.UndefinedValue).Ptr);
         }
-        catch (JSException jsEx)
-        {
-            _vm.Exports.Throw(jsEx.Handle.Ptr);
-            return 0;
-        }
         catch (Exception ex)
         {
-            using var err = _vm.NewError(ex);
-            _vm.Exports.Throw(err.Ptr);
-            return 0;
+            // A live JSException of this VM rethrows its original guest value; anything
+            // else becomes a guest Error. If building that Error runs out of memory, the
+            // out-of-memory exception is thrown instead.
+            return _vm.ThrowHostException(ex);
         }
         finally
         {
