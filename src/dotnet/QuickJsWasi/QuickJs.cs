@@ -421,7 +421,16 @@ public sealed class QuickJs : IDisposable
     {
         var exception = GetException();
         _activeScope?.Remove(exception);
-        return new JSException(exception);
+        try
+        {
+            return new JSException(exception);
+        }
+        catch
+        {
+            // Reading the error's fields failed: release the taken guest value with it.
+            exception.Dispose();
+            throw;
+        }
     }
 
     /// <summary>Throw the pending guest exception if <paramref name="handle"/> is the exception sentinel; otherwise return it.</summary>
@@ -574,6 +583,8 @@ public sealed class QuickJs : IDisposable
         while (true)
         {
             count += DrainCompletedTaskBridges(scanAll: false);
+            // Converting a task result runs host code, which may have disposed the VM.
+            ThrowIfDisposed();
             if (Exports.IsJobPending() == 0)
             {
                 var moreCompleted = DrainCompletedTaskBridges(scanAll: true);

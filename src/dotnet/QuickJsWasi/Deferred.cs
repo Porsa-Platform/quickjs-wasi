@@ -18,6 +18,11 @@ public sealed class Deferred
 
     public JSValueHandle Handle { get; }
 
+    /// <summary>The private resolver pair (for tests).</summary>
+    internal JSValueHandle ResolveFunction => _resolve;
+
+    internal JSValueHandle RejectFunction => _reject;
+
     /// <summary>
     /// A task that completes when the QuickJS promise settles (fulfilled or rejected),
     /// which can be later than the <see cref="Resolve"/>/<see cref="Reject"/> call, e.g.

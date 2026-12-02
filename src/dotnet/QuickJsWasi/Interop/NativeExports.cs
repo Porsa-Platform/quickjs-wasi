@@ -53,7 +53,20 @@ internal sealed class NativeExports
         _ => throw new NotSupportedException($"Unsupported WASM argument type: {value.GetType().FullName}")
     };
 
-    private object? Call(string name, params object[] args) => args.Length == 0 ? Fn(name).Invoke() : Fn(name).Invoke(args.Select(Box).ToArray());
+    /// <summary>
+    /// Test-only fault injection. When set, every export call goes through it with the
+    /// export name, its arguments and a callback that performs the real call (with
+    /// possibly replaced arguments). Tests use it where the upstream suite mocks an export.
+    /// </summary>
+    internal Func<string, object[], Func<object[], object?>, object?>? Interceptor { get; set; }
+
+    private object? Call(string name, params object[] args)
+    {
+        var interceptor = Interceptor;
+        return interceptor is null ? Invoke(name, args) : interceptor(name, args, actual => Invoke(name, actual));
+    }
+
+    private object? Invoke(string name, object[] args) => args.Length == 0 ? Fn(name).Invoke() : Fn(name).Invoke(args.Select(Box).ToArray());
 
     public void Initialize() => Call("_initialize");
     public int Init() => Convert.ToInt32(Call("qjs_init")!);

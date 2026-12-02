@@ -18,7 +18,10 @@ Gap numbers are kept stable so commits and issues can refer to them.
 
 ### Resolved in 1.6.0 (upstream 3.6.4–3.7.1)
 
-Tests are in `ConstructionFailureTests`, `HostPromiseLifecycleTests`, `BigIntTests` and `AllocatedSizeTests`.
+Tests are in `ConstructionFailureTests`, `ConstrainedSnapshotTests`, `FaultInjectionTests`, `FallbackResultTests`, `HostPromiseLifecycleTests`, `BigIntTests` and `AllocatedSizeTests`.
+
+- **Mocked failures:** upstream tests that mock with `vi.spyOn` use `NativeExports.Interceptor`, an internal test-only hook that can fail or redirect a single wasm export call.
+- **Snapshot memory layouts:** upstream hard-codes limits and filler counts measured for the TS host (227185 bytes, 22/23 shapes). `ConstrainedSnapshotTests` measures them for this host instead: it finds the fewest fillers that make a construction fail with no headroom, then binary-searches the largest failing limit.
 
 | Upstream | Fix |
 |---|---|
@@ -27,7 +30,7 @@ Tests are in `ConstructionFailureTests`, `HostPromiseLifecycleTests`, `BigIntTes
 | #60 | Host functions (`NewHostFunction`, `NewEphemeralFunction`, internal callbacks) register their callback only after native construction succeeds. Successful construction keeps an earlier pending exception. `PromiseThenRaw` throws on failure. `Deferred.Settled` and `ResolvePromise` roll back a failed subscription; `Settled` caches only a successful one. |
 | #61 | `NewPromise` throws before reading or owning resolver outputs (one 8-byte scratch buffer). Its private resolvers are not tracked by an enclosing `WithScope`, so the promise can be settled after the scope closes (before, they were freed at scope exit). |
 | #62 | `Deferred.Resolve`/`Reject` surface a throwing resolver as a `JSException` (via `CallFunction`, not `CallFunctionRaw`) and still release both resolvers. |
-| #63 | `Dispose` faults every pending `ResolvePromise` / `Settled` task with `ObjectDisposedException`, and later results are released. A task result that cannot be converted (e.g. OOM) rejects the guest promise with that failure instead of leaving it pending. `ResolvePromise` results are not tracked by an enclosing `WithScope`. `ExecutePendingJobs` throws the job's original exception (already the case in .NET). |
+| #63 | `Dispose` faults every pending `ResolvePromise` / `Settled` task with `ObjectDisposedException`, and later results are released. A task result that cannot be converted (e.g. OOM) rejects the guest promise with that failure instead of leaving it pending. `ResolvePromise` results are not tracked by an enclosing `WithScope`. `ExecutePendingJobs` throws the job's original exception (already the case in .NET), and throws `ObjectDisposedException` if converting a task result disposed the VM. If reading an exception's fields fails, the taken exception value is released. |
 | #65 | quickjs-ng v0.18.0: out-of-memory errors are uncatchable by guest code. |
 | #67 | `GetAllocatedSize()` (constant-time) and `MemoryUsage.AllocatedSize`. |
 | #69 | `NewBigInt(BigInteger)` and `ToBigInteger()` are exact beyond 64 bits; `HostToHandle(BigInteger)` no longer throws `OverflowException`; `Dump` returns a `BigInteger` for a BigInt outside the `long` range. `Identity` is 0 for doubles (C fix). |
@@ -166,7 +169,7 @@ Mapping of `test/*.test.ts` to `src/dotnet/QuickJsWasi.Tests`:
 |---|---|
 | lossless-strings, portable-handles, promise-retention, eval "module completion" | ✅ full (`LosslessStringTests`, `PortableHandleTests`, `PromiseRetentionTests`, `ModuleCompletionTests`) |
 | eval, functions, handle-lifetime, introspection, values, promises, snapshot, limits, symbols, bytecode, binary | Partial (core paths only) |
-| construction-failures, function-/promise-construction-failures, host-promise-lifecycle, allocated-size, values (wide BigInt), introspection (double identity), limits (uncatchable OOM) | Partial: every scenario reachable without mocking or snapshot arena fixtures (`ConstructionFailureTests`, `HostPromiseLifecycleTests`, `BigIntTests`, `AllocatedSizeTests`) |
+| construction-failures, function-/promise-construction-failures, host-promise-lifecycle, allocated-size, values (wide BigInt), introspection (double identity), limits (uncatchable OOM) | ✅ Ported, adapted to the .NET bridge (`ConstructionFailureTests`, `ConstrainedSnapshotTests`, `FaultInjectionTests`, `FallbackResultTests`, `HostPromiseLifecycleTests`, `BigIntTests`, `AllocatedSizeTests`). Not portable: TS-only mechanics (`queueMicrotask` staging, detached host-Promise reactions, the VM-wide `_ownedHandles` set). Differences: `ToManagedString` reads a failing coercion as `""` (TS `"<null>"`), and `ToByteArray` reads a detached `ArrayBuffer` as empty (TS throws). |
 | Parity fixes (promises interception, `markPromiseHandled`, proxy introspection, className, timezone host/fixed/callback, `maxStackSize` range, versions) | ✅ `ParityTests` |
 | memory-growth, promise-rejection (`onUnhandledRejection` cases), gc, gc-threshold edge cases, module-loader (13 of 14), intrinsics (17 of 18), base64, wasi | ❌ Not ported; portable without new APIs, except the `wasi` option |
 | extensions, crypto, encoding, headers, structured-clone, wpt-*, devalue-round-trip | ❌ Need extension support (Gap 7) |
