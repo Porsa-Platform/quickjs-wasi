@@ -80,4 +80,11 @@ public sealed record MemoryUsage
 
     /// <summary>Binary object memory size.</summary>
     public long BinaryObjectSize { get; init; }
+
+    /// <summary>
+    /// Bytes currently allocated from WASM linear memory: the value
+    /// <see cref="QuickJsOptions.MemoryLimit"/> is enforced against. Same value as
+    /// <see cref="QuickJs.GetAllocatedSize"/>.
+    /// </summary>
+    public long AllocatedSize { get; init; }
 }

@@ -15,6 +15,13 @@ compiled to a WASI reactor WebAssembly binary and exposes it through a clean C# 
 - **Zero native deps** — the entire QuickJS engine ships as an embedded WASM binary inside the NuGet package.
 - **Cheap to create** — the WASM module is compiled once per process (per distinct binary) and shared by every VM, so a `CreateAsync`/`RestoreAsync` costs under a millisecond and VMs are created in parallel. Before 1.5.0 each one compiled the module afresh (~150 ms, serialized).
 
+> **New in 1.6.0** (upstream quickjs-wasi 3.6.4–3.7.1, QuickJS-NG v0.18.0):
+> - Exact BigInts of any size with `System.Numerics.BigInteger`: `NewBigInt`, `ToBigInteger` ([§6](#6-value-types)).
+> - `GetAllocatedSize()`, a constant-time memory reading, and `MemoryUsage.AllocatedSize` ([§13](#13-memory-and-performance)).
+> - Out-of-memory errors can no longer be caught by guest code; they always reach the host ([§13.1](#131-memory-limit)).
+> - Creating values, host functions and promises throws `JSException` on failure instead of returning a broken handle ([§11](#11-error-handling)).
+> - Promise fixes: `Dispose` faults pending `ResolvePromise`/`Settled` tasks; resolvers outlive `WithScope`; resolver failures throw ([§10](#10-promises-and-async)).
+
 ---
 
 ## Table of contents
@@ -271,10 +278,13 @@ if (settled is JSPromiseResult.Fulfilled f)
 ### 6.1 Creating values
 
 ```csharp
+using System.Numerics; // BigInteger
+
 // Primitives
 using var str  = vm.NewString("hello");
 using var num  = vm.NewNumber(3.14);
 using var big  = vm.NewBigInt64(9_999_999_999L);
+using var huge = vm.NewBigInt(BigInteger.Pow(2, 100)); // System.Numerics.BigInteger, any size, exact
 using var sym  = vm.NewSymbol("mySymbol", isGlobal: false);
 using var gsym = vm.NewSymbol("shared",   isGlobal: true); // Symbol.for("shared")
 
@@ -316,6 +326,10 @@ Console.WriteLine(vm.Exports.GetBool(z.Ptr) != 0); // True
 // BigInt
 using var bigVal = vm.Eval("9007199254740993n");
 Console.WriteLine(bigVal.ToInt64());      // 9007199254740993
+
+// BigInt of any size (ToInt64 wraps outside the 64-bit range)
+using var wide = vm.Eval("2n ** 100n");
+BigInteger exact = wide.ToBigInteger();   // 1267650600228229401496703205376
 
 // ArrayBuffer / Uint8Array
 using var buf = vm.Eval("new Uint8Array([10, 20, 30]).buffer");
@@ -530,6 +544,17 @@ catch (JSException ex)
 }
 ```
 
+How a host exception reaches the guest:
+
+- A `JSException` from the same VM rethrows its **original guest value** (so `e === original` holds in a
+  guest `catch`). The guest gets its own reference, so your handle stays usable.
+- A `JSException` whose handle was already disposed becomes a new `Error` with the same `name` and `message`.
+- Any other exception becomes an `Error` whose `name` is the .NET type name.
+- If building that `Error` runs out of memory, the out-of-memory error is thrown instead.
+
+`NewHostFunction` throws `JSException` if the guest function cannot be created (e.g. out of memory). The
+callback is then **not** registered, so the name stays free for a later attempt.
+
 Async host callbacks are also supported. They return a QuickJS `Promise`
 immediately and settle it when the returned `Task` completes:
 
@@ -636,6 +661,24 @@ vm.ExecutePendingJobs(); // runs the .then callback → prints "Resolved: done!"
 
 To reject instead of resolve use `pendingDeferred.Reject(errorHandle)`.
 
+- **One-shot:** only the first `Resolve`/`Reject` settles the promise; later calls are no-ops.
+- **Failures throw:** if the resolver itself throws, `Resolve`/`Reject` throw a `JSException`. The pair is
+  released anyway and is not retried.
+- **Scopes:** created inside `WithScope`, only `Handle` is disposed when the scope closes. The private
+  resolvers survive, so you can still settle the promise afterwards.
+
+`Deferred.Settled` is a `Task` that completes when the guest promise actually settles, which can be later
+than the `Resolve` call (e.g. when resolving with another pending promise). It completes during
+`ExecutePendingJobs`, faults with `ObjectDisposedException` if the VM is disposed first, and runs no guest
+code to subscribe:
+
+```csharp
+var settled = deferred.Settled;   // subscribe (read while Handle is alive)
+deferred.Resolve(value);
+vm.ExecutePendingJobs();
+await settled;
+```
+
 ### 10.2 ResolvePromise — await settlement
 
 `ResolvePromise` bridges a QuickJS promise to a .NET `Task<JSPromiseResult>`:
@@ -684,6 +727,18 @@ var settled = await task;
 
 If the handle passed to `ResolvePromise` is not a promise, it is treated as an immediately fulfilled value.
 
+- **You own the result handle**, even when `ResolvePromise` is called inside `WithScope`.
+- **Disposal:** if the VM is disposed before the promise settles, the task faults with
+  `ObjectDisposedException` instead of never completing.
+- **Setup failure:** if subscribing to the promise fails, the returned task faults with that error.
+
+When a bridged `Task` completes, its outcome is delivered during `ExecutePendingJobs[Async]`:
+
+- **Conversion failure:** if the result cannot be converted to a guest value (e.g. it exhausts
+  `MemoryLimit`), the guest promise is **rejected** with that error rather than left pending.
+- **Delivery failure:** if delivering it fails anyway (the resolver throws), the exception is thrown from
+  `ExecutePendingJobs` to you; the VM stays usable.
+
 ### 10.3 Executing the microtask queue
 
 QuickJS's job queue does **not** run automatically. You must call `ExecutePendingJobs()` after any code that enqueues microtasks (Promise reactions, `queueMicrotask`, etc.):
@@ -696,6 +751,11 @@ int jobsRun = vm.ExecutePendingJobs(); // prints "42", returns 1
 When async host callbacks are involved, use `await vm.ExecutePendingJobsAsync(cancellationToken)`
 instead (see [section 8](#8-host-functions)): it also waits for in-flight host tasks and keeps
 pumping until both the queue and the host tasks are drained.
+
+If a job fails (for example, the interrupt handler stopped it, or it ran out of memory),
+`ExecutePendingJobs` throws a `JSException` carrying the job's **original** error (e.g. message
+`interrupted`). The remaining jobs stay queued and the VM stays usable: call it again to continue.
+If host code disposes the VM while a result is being delivered, it throws `ObjectDisposedException`.
 
 ---
 
@@ -733,6 +793,25 @@ using var err2 = vm.NewError(new InvalidOperationException("bad state"));
 using var exc = vm.GetException();
 ```
 
+Creating guest values can fail too, most often when `MemoryLimit` is reached. `NewString`, `NewObject`,
+`NewArray`, `NewSymbol`, `NewArrayBuffer`, `NewUInt8Array`, `NewBigInt`/`NewBigInt64`, `NewError`,
+`NewHostFunction`, `NewEphemeralFunction`, `NewPromise` and `HostToHandle` all throw a `JSException` on failure.
+They never return an exception handle, and anything partially built (e.g. half of an array) is released:
+
+```csharp
+try
+{
+    using var big = vm.HostToHandle(hugeDictionary);
+}
+catch (JSException ex) when (ex.Name == "InternalError") // "out of memory"
+{
+    // nothing leaked; the VM is still usable
+}
+```
+
+A `JSException` thrown inside `WithScope` survives the scope closing: its `Handle` is still alive when you
+catch it outside, and you dispose it.
+
 ---
 
 ## 12. Value marshalling
@@ -748,7 +827,7 @@ using var exc = vm.GetException();
 | `boolean`                   | `bool`                                 |
 | `number`                    | `double`                               |
 | `string`                    | `string`                               |
-| `bigint`                    | `long`                                 |
+| `bigint`                    | `long`, or `BigInteger` beyond 64 bits |
 | `symbol` (global)           | `JsSymbol` record                      |
 | `symbol` (local)            | `QuickJs.Undefined`                    |
 | `ArrayBuffer` / typed array | `byte[]`                               |
@@ -780,6 +859,7 @@ using var h3 = vm.HostToHandle(42.0);              // JS number
 using var h4 = vm.HostToHandle("hello");           // JS string
 using var h5 = vm.HostToHandle(true);              // JS boolean
 using var h6 = vm.HostToHandle(9999999999L);       // JS BigInt
+using var h6b = vm.HostToHandle(BigInteger.Pow(2, 100)); // JS BigInt, exact
 using var h7 = vm.HostToHandle(new byte[]{1,2,3}); // JS ArrayBuffer
 
 // Arrays and dictionaries become JS arrays/objects
@@ -816,6 +896,16 @@ catch (JSException ex) when (ex.Name == "InternalError")
     Console.WriteLine("OOM: " + ex.Message);
 }
 ```
+
+Out-of-memory errors are **uncatchable by guest code** (quickjs-ng 0.18): guest `catch`/`finally`
+blocks are skipped and the error always reaches the host as a `JSException`, leaving the VM usable.
+Host-side construction (`NewString`, `NewObject`, `NewError`, `HostToHandle`, `NewHostFunction`,
+`NewPromise`, …) also throws a `JSException` when the guest runs out of memory, instead of
+returning an exception handle; partially built values are released.
+
+To sample memory cheaply, `vm.GetAllocatedSize()` returns the bytes the runtime has allocated, the
+value `MemoryLimit` is enforced against. It is constant-time, unlike `GetMemoryUsage()`, which walks
+the whole heap; `MemoryUsage.AllocatedSize` reports the same value.
 
 ### 13.2 Stack size
 
@@ -865,9 +955,12 @@ Console.WriteLine($"JS functions:       {usage.JsFuncCount}");
 Console.WriteLine($"Atoms:              {usage.AtomCount}");
 Console.WriteLine($"Array count:        {usage.ArrayCount}");
 Console.WriteLine($"Binary objects:     {usage.BinaryObjectCount}");
+Console.WriteLine($"Allocated:          {usage.AllocatedSize:N0} bytes"); // what MemoryLimit is enforced against
 ```
 
-All 26 fields mirror the QuickJS `JSMemoryUsage` struct.
+26 fields mirror the QuickJS `JSMemoryUsage` struct. `AllocatedSize` is the runtime's allocation counter,
+the same value as `vm.GetAllocatedSize()`. Prefer `GetAllocatedSize()` for frequent sampling: it is
+constant-time, while `GetMemoryUsage()` walks the whole heap.
 
 ---
 
