@@ -1,3 +1,4 @@
+using System.Numerics;
 using QuickJsWasi.Interop;
 
 namespace QuickJsWasi;
@@ -80,12 +81,7 @@ public sealed class JSValueHandle : IDisposable
     {
         get
         {
-            using var name = new JSValueHandle(Vm, Vm.Exports.GetClassName(Ptr));
-            if (name.IsException)
-            {
-                throw new JSException(Vm.GetException());
-            }
-
+            using var name = Vm.ThrowIfException(new JSValueHandle(Vm, Vm.Exports.GetClassName(Ptr)));
             return name.IsUndefined ? null : name.ToManagedString();
         }
     }
@@ -327,11 +323,7 @@ public sealed class JSValueHandle : IDisposable
         var descPtr = Vm.Exports.GetOwnPropertyDescriptor(Ptr, key.Ptr);
         if (descPtr == 0) return null;
 
-        using var descHandle = new JSValueHandle(Vm, descPtr);
-        if (descHandle.IsException)
-        {
-            throw new JSException(Vm.GetException());
-        }
+        using var descHandle = Vm.ThrowIfException(new JSValueHandle(Vm, descPtr));
 
         using var enumerableHandle = descHandle.GetProp("enumerable");
         using var configurableHandle = descHandle.GetProp("configurable");
@@ -405,25 +397,14 @@ public sealed class JSValueHandle : IDisposable
     /// Check <see cref="IsProxy"/> first; the target may itself be a Proxy.
     /// </summary>
     /// <exception cref="JSException">This value is not a Proxy.</exception>
-    public JSValueHandle GetProxyTarget() => ThrowIfException(new JSValueHandle(Vm, Vm.Exports.GetProxyTarget(Ptr)));
+    public JSValueHandle GetProxyTarget() => Vm.ThrowIfException(new JSValueHandle(Vm, Vm.Exports.GetProxyTarget(Ptr)));
 
     /// <summary>
     /// The <c>[[ProxyHandler]]</c> of this Proxy, read without firing any traps.
     /// Check <see cref="IsProxy"/> first.
     /// </summary>
     /// <exception cref="JSException">This value is not a Proxy.</exception>
-    public JSValueHandle GetProxyHandler() => ThrowIfException(new JSValueHandle(Vm, Vm.Exports.GetProxyHandler(Ptr)));
-
-    private JSValueHandle ThrowIfException(JSValueHandle handle)
-    {
-        if (!handle.IsException)
-        {
-            return handle;
-        }
-
-        handle.Dispose();
-        throw new JSException(Vm.GetException());
-    }
+    public JSValueHandle GetProxyHandler() => Vm.ThrowIfException(new JSValueHandle(Vm, Vm.Exports.GetProxyHandler(Ptr)));
     public double ToNumber() => Vm.Exports.GetFloat64(Ptr);
     public bool ToBool() => ToBoolean();
 
@@ -447,6 +428,50 @@ public sealed class JSValueHandle : IDisposable
     /// </summary>
     public int Identity => Vm.Exports.GetValuePtr(Ptr);
 
+    /// <summary>
+    /// Extract the value as a BigInt, exactly, whatever its size. Values that are not BigInts
+    /// are converted with the engine's <c>ToBigInt</c> semantics and truncated to a signed
+    /// 64-bit integer, as by <see cref="ToInt64"/>.
+    /// </summary>
+    /// <exception cref="JSException">Reading the BigInt failed (e.g. out of memory).</exception>
+    public BigInteger ToBigInteger()
+    {
+        if (!IsBigInt)
+        {
+            return ToInt64();
+        }
+
+        var lenOutPtr = Vm.Exports.WasmMalloc(4);
+        try
+        {
+            // Little-endian two's complement in a malloc'd copy (empty for 0n).
+            var bufPtr = Vm.Exports.GetBigIntBytes(Ptr, lenOutPtr);
+            if (bufPtr == 0)
+            {
+                throw Vm.PendingException();
+            }
+
+            try
+            {
+                var length = WasmMemoryAccessor.ReadInt32(Vm.Exports.Memory, lenOutPtr);
+                return length == 0 ? BigInteger.Zero : new BigInteger(WasmMemoryAccessor.ReadBytes(Vm.Exports.Memory, bufPtr, length));
+            }
+            finally
+            {
+                Vm.Exports.WasmFree(bufPtr);
+            }
+        }
+        finally
+        {
+            Vm.Exports.WasmFree(lenOutPtr);
+        }
+    }
+
+    /// <summary>
+    /// Extract the value as a signed 64-bit integer, with the engine's <c>ToBigInt</c>
+    /// semantics. A BigInt outside the 64-bit range wraps; use <see cref="ToBigInteger"/>
+    /// to read it exactly.
+    /// </summary>
     public long ToInt64()
     {
         var loPtr = Vm.Exports.WasmMalloc(4);

@@ -3,7 +3,7 @@
 The TypeScript library (`src/index.ts`, `src/wasi-shim.ts`, `src/extensions.ts`, `test/*.test.ts`) is the
 reference implementation. This document tracks how the .NET host (`src/dotnet/QuickJsWasi`) matches it.
 
-- **Reference:** upstream `quickjs-wasi` 3.6.3 (quickjs-ng v0.17.0). **.NET package:** 1.5.0.
+- **Reference:** upstream `quickjs-wasi` 3.7.1 (quickjs-ng v0.18.0). **.NET package:** 1.6.0.
 - **Status keys:** ✅ ported · ⚠️ ported, behaves differently · ❌ missing · ➕ .NET-only.
 - When you port an upstream change, update the matching row and the [upstream sync log](#upstream-sync-log).
 
@@ -15,6 +15,27 @@ reference implementation. This document tracks how the .NET host (`src/dotnet/Qu
 | 11 | `getGlobal()` … `getFalse()` methods | Methods alongside the cached getters | Only the `Global` / `UndefinedValue` / … properties | ❌ by design: the properties cover it |
 
 Gap numbers are kept stable so commits and issues can refer to them.
+
+### Resolved in 1.6.0 (upstream 3.6.4–3.7.1)
+
+Tests are in `ConstructionFailureTests`, `ConstrainedSnapshotTests`, `FaultInjectionTests`, `FallbackResultTests`, `HostPromiseLifecycleTests`, `BigIntTests` and `AllocatedSizeTests`.
+
+- **Mocked failures:** upstream tests that mock with `vi.spyOn` use `NativeExports.Interceptor`, an internal test-only hook that can fail or redirect a single wasm export call.
+- **Snapshot memory layouts:** upstream hard-codes limits and filler counts measured for the TS host (227185 bytes, 22/23 shapes). `ConstrainedSnapshotTests` measures them for this host instead: it finds the fewest fillers that make a construction fail with no headroom, then binary-searches the largest failing limit.
+
+| Upstream | Fix |
+|---|---|
+| #58 | `NewString` / `NewObject` / `NewArray` / `NewSymbol` / `NewArrayBuffer` / `NewUInt8Array` / `NewBigInt64` / `NewError` throw `JSException` instead of returning an exception handle. `HostToHandle` checks index writes and releases a partially built array, dictionary or POCO. A `JSException` escapes the `WithScope` it was thrown in. Host callbacks and module loaders forward a live `JSException` of the VM as its original guest value (a duplicate, so the caller's handle stays usable); a disposed one becomes a new `Error` with its cached `name`/`message`; if building that `Error` runs out of memory, the OOM is thrown instead. The `qjs_throw` result box is now freed (it leaked before). |
+| #59 | Callback-name encoding failure raises the native exception (C only, via the rebuilt `quickjs.wasm`). |
+| #60 | Host functions (`NewHostFunction`, `NewEphemeralFunction`, internal callbacks) register their callback only after native construction succeeds. Successful construction keeps an earlier pending exception. `PromiseThenRaw` throws on failure. `Deferred.Settled` and `ResolvePromise` roll back a failed subscription; `Settled` caches only a successful one. |
+| #61 | `NewPromise` throws before reading or owning resolver outputs (one 8-byte scratch buffer). Its private resolvers are not tracked by an enclosing `WithScope`, so the promise can be settled after the scope closes (before, they were freed at scope exit). |
+| #62 | `Deferred.Resolve`/`Reject` surface a throwing resolver as a `JSException` (via `CallFunction`, not `CallFunctionRaw`) and still release both resolvers. |
+| #63 | `Dispose` faults every pending `ResolvePromise` / `Settled` task with `ObjectDisposedException`, and later results are released. A task result that cannot be converted (e.g. OOM) rejects the guest promise with that failure instead of leaving it pending. `ResolvePromise` results are not tracked by an enclosing `WithScope`. `ExecutePendingJobs` throws the job's original exception (already the case in .NET), and throws `ObjectDisposedException` if converting a task result disposed the VM. If reading an exception's fields fails, the taken exception value is released. |
+| #65 | quickjs-ng v0.18.0: out-of-memory errors are uncatchable by guest code. |
+| #67 | `GetAllocatedSize()` (constant-time) and `MemoryUsage.AllocatedSize`. |
+| #69 | `NewBigInt(BigInteger)` and `ToBigInteger()` are exact beyond 64 bits; `HostToHandle(BigInteger)` no longer throws `OverflowException`; `Dump` returns a `BigInteger` for a BigInt outside the `long` range. `Identity` is 0 for doubles (C fix). |
+
+**Intentional .NET difference (#63):** the .NET bridge settles host tasks synchronously inside `ExecutePendingJobs[Async]`, so a failure while settling (a throwing resolver, or a failed error conversion) propagates to that caller as an exception; the VM is not terminated. TS settles from detached host-Promise reactions, so it terminates the VM and rejects its observers instead.
 
 ### Resolved in 1.4.0
 
@@ -54,8 +75,9 @@ Tests are in `QuickJsWasi.Tests/ParityTests.cs` unless noted.
 | `executePendingJobs` | `ExecutePendingJobs` | ⚠️ Also delivers completed async host tasks |
 | — | `ExecutePendingJobsAsync(CancellationToken)` | ➕ Awaits in-flight async host tasks until drained |
 | `runGC` / `gcThreshold` / `getMemoryUsage` | `RunGc` / `GcThreshold` / `GetMemoryUsage` | ✅ (no disposed check) |
+| `getAllocatedSize` | `GetAllocatedSize` (`long`) | ✅ |
 | `newString` / `newNumber` / `newObject` / `newArray` | same | ✅ |
-| `newBigInt(bigint)` | `NewBigInt64(long)` | ✅ |
+| `newBigInt(bigint)` | `NewBigInt(BigInteger)` (+ `NewBigInt64(long)`) | ✅ Exact for any size |
 | `newSymbolFor` | `NewSymbol(desc, isGlobal)` | ✅ ➕ (local symbols too) |
 | `newArrayBuffer` / `newUint8Array` | `NewArrayBuffer` / `NewUInt8Array` | ✅ |
 | `newFunction` | `NewHostFunction` (+ async overloads ➕) | ✅ |
@@ -85,7 +107,7 @@ Tests are in `QuickJsWasi.Tests/ParityTests.cs` unless noted.
 | `getPrototypeOf` | same | ✅ |
 | `getProxyTarget` / `getProxyHandler` | same | ✅ |
 | `getProp` / `setProp` / `defineProp` | same | ✅ |
-| `toNumber` / `toBigInt` / `toArrayBuffer` / `toUint8Array` / `toString` | `ToNumber` / `ToInt64` / `ToByteArray` / `ToManagedString` | ✅ |
+| `toNumber` / `toBigInt` / `toArrayBuffer` / `toUint8Array` / `toString` | `ToNumber` / `ToBigInteger` (+ `ToInt64`) / `ToByteArray` / `ToManagedString` | ✅ |
 
 ### Other types and constants
 
@@ -111,9 +133,9 @@ Tests are in `QuickJsWasi.Tests/ParityTests.cs` unless noted.
 
 ## WASM exports
 
-- `c/interface.c` exports 104 `qjs_*` / `wasm_*` functions.
+- `c/interface.c` exports 108 `qjs_*` / `wasm_*` functions.
 - `Interop/NativeExports.cs` wraps all of them, plus `_initialize`. No wrapper calls an export that doesn't exist.
-- Wrappers that nothing calls: `Destroy`, `GetString` and `TypeOf`. TS doesn't use these either.
+- Wrappers that nothing in the library calls: `Destroy`, `GetString`, `TypeOf` (TS doesn't use these either) and `IsUncatchableError` (TS uses it only to keep a VM alive after an interrupted automatic settlement, which .NET doesn't need: see #63 above).
 - Host imports (`env.host_*`, WASI) are all defined. .NET also defines `proc_exit` (unused).
 - A missing export throws `InvalidOperationException` naming the stale `quickjs.wasm`. Rebuild it with `make quickjs.wasm`; on Windows, run `make setup` first.
 
@@ -133,7 +155,7 @@ Tests are in `QuickJsWasi.Tests/ParityTests.cs` unless noted.
 | `undefined` | `undefined` | `QuickJs.Undefined` sentinel |
 | Global / local symbol | `Symbol.for` / `undefined` | `JsSymbol` / `Undefined` |
 | Typed arrays | Matching typed array | `byte[]` |
-| BigInt | `bigint` | `long` (and a host `long` becomes a JS BigInt) |
+| BigInt | `bigint` | `long`, or `BigInteger` beyond 64 bits (a host `long` or `BigInteger` becomes a JS BigInt) |
 | Error | `Error` | `System.Exception` (`Source` = name, `Data["stack"]`). A host `Exception` passed to `HostToHandle` is reflected as a plain object. |
 | Promise / Task | Auto-runs jobs on settle | Bridged; delivered by `ExecutePendingJobs[Async]` |
 | Objects | Plain objects | `IDictionary` and POCOs (reflection) |
@@ -147,6 +169,7 @@ Mapping of `test/*.test.ts` to `src/dotnet/QuickJsWasi.Tests`:
 |---|---|
 | lossless-strings, portable-handles, promise-retention, eval "module completion" | ✅ full (`LosslessStringTests`, `PortableHandleTests`, `PromiseRetentionTests`, `ModuleCompletionTests`) |
 | eval, functions, handle-lifetime, introspection, values, promises, snapshot, limits, symbols, bytecode, binary | Partial (core paths only) |
+| construction-failures, function-/promise-construction-failures, host-promise-lifecycle, allocated-size, values (wide BigInt), introspection (double identity), limits (uncatchable OOM) | ✅ Ported, adapted to the .NET bridge (`ConstructionFailureTests`, `ConstrainedSnapshotTests`, `FaultInjectionTests`, `FallbackResultTests`, `HostPromiseLifecycleTests`, `BigIntTests`, `AllocatedSizeTests`). Not portable: TS-only mechanics (`queueMicrotask` staging, detached host-Promise reactions, the VM-wide `_ownedHandles` set). Differences: `ToManagedString` reads a failing coercion as `""` (TS `"<null>"`), and `ToByteArray` reads a detached `ArrayBuffer` as empty (TS throws). |
 | Parity fixes (promises interception, `markPromiseHandled`, proxy introspection, className, timezone host/fixed/callback, `maxStackSize` range, versions) | ✅ `ParityTests` |
 | memory-growth, promise-rejection (`onUnhandledRejection` cases), gc, gc-threshold edge cases, module-loader (13 of 14), intrinsics (17 of 18), base64, wasi | ❌ Not ported; portable without new APIs, except the `wasi` option |
 | extensions, crypto, encoding, headers, structured-clone, wpt-*, devalue-round-trip | ❌ Need extension support (Gap 7) |
@@ -160,3 +183,12 @@ Mapping of `test/*.test.ts` to `src/dotnet/QuickJsWasi.Tests`:
 | #50 `93a7b0b` | Settled module evaluation exposes the namespace without running jobs | Via the rebuilt `quickjs.wasm`; `ModuleCompletionTests` |
 | #53 `1f38685` | quickjs-ng v0.17.0 | Via the rebuilt `quickjs.wasm` |
 | #56 `2d87476` | `Deferred` releases both resolvers; settle-once | `Deferred.Settle`; `PromiseRetentionTests` |
+| #58 `5adbf50` | Propagate guest failures during host data conversion | 1.6.0, see above |
+| #59 `c9cbb11` | Preserve exceptions when callback-name encoding fails | Via the rebuilt `quickjs.wasm` |
+| #60 `9c659ce` | Transactional host function construction | 1.6.0, see above |
+| #61 `1de024c` | Reject failed Promise capability construction | 1.6.0, see above |
+| #62 `6596aea` | Surface Deferred resolver failures | 1.6.0, see above |
+| #63 `6380a3b` | Own asynchronous host Promise failures | 1.6.0, adapted (see above) |
+| #65 `13c0813` | quickjs-ng v0.18.0 (uncatchable OOM) | Via the rebuilt `quickjs.wasm`; `AllocatedSizeTests.OutOfMemoryIsUncatchableByGuestCode` |
+| #67 `1acb242` | `getAllocatedSize()` | `GetAllocatedSize`, `MemoryUsage.AllocatedSize` |
+| #69 `c65c5a3` | `identity` is 0 for doubles; exact BigInt beyond int64 | `NewBigInt`, `ToBigInteger`; `BigIntTests` |

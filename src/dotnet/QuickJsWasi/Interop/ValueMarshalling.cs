@@ -19,7 +19,12 @@ internal static class ValueMarshalling
         if (handle.IsBool) return e.GetBool(handle.Ptr) != 0;
         if (handle.IsNumber) return e.GetFloat64(handle.Ptr);
         if (handle.IsString) return handle.ToManagedString();
-        if (handle.IsBigInt) return handle.ToInt64();
+        if (handle.IsBigInt)
+        {
+            // long when it fits (the historical type), BigInteger beyond the 64-bit range.
+            var big = handle.ToBigInteger();
+            return big >= long.MinValue && big <= long.MaxValue ? (object)(long)big : big;
+        }
         if (handle.IsFunction) return QuickJs.Undefined;
         if (handle.IsArrayBuffer) return handle.ToByteArray();
         if (handle.IsSymbol)
@@ -200,7 +205,7 @@ internal static class ValueMarshalling
         if (value is byte[] bytes) return vm.NewArrayBuffer(bytes);
         if (value is char c) return vm.NewString(c.ToString());
         if (value is Enum) return vm.NewString(value.ToString()!);
-        if (value is BigInteger big) return vm.NewBigInt64(checked((long)big));
+        if (value is BigInteger big) return vm.NewBigInt(big);
         if (value is long l) return vm.NewBigInt64(l);
         if (value is int or short or byte or sbyte or ushort or uint or ulong or float or double or decimal)
         {
@@ -209,26 +214,26 @@ internal static class ValueMarshalling
 
         if (value is IList list)
         {
-            var result = vm.NewArray();
-            for (var i = 0; i < list.Count; i++)
+            return Populate(vm.NewArray(), result =>
             {
-                using var item = HostToHandle(vm, list[i]);
-                vm.Exports.SetPropUInt32(result.Ptr, (uint)i, item.Ptr);
-            }
-
-            return result;
+                for (var i = 0; i < list.Count; i++)
+                {
+                    using var item = HostToHandle(vm, list[i]);
+                    vm.ThrowOnNegative(vm.Exports.SetPropUInt32(result.Ptr, (uint)i, item.Ptr));
+                }
+            });
         }
 
         if (value is IDictionary dictionary)
         {
-            var result = vm.NewObject();
-            foreach (DictionaryEntry entry in dictionary)
+            return Populate(vm.NewObject(), result =>
             {
-                using var item = HostToHandle(vm, entry.Value);
-                result.SetProp(Convert.ToString(entry.Key)!, item);
-            }
-
-            return result;
+                foreach (DictionaryEntry entry in dictionary)
+                {
+                    using var item = HostToHandle(vm, entry.Value);
+                    result.SetProp(Convert.ToString(entry.Key)!, item);
+                }
+            });
         }
 
         if (value is JsSymbol symbol && symbol.IsGlobal)
@@ -236,18 +241,37 @@ internal static class ValueMarshalling
             return vm.NewSymbol(symbol.Description, true);
         }
 
-        var objectResult = vm.NewObject();
-        foreach (var property in value.GetType().GetProperties(BindingFlags.Instance | BindingFlags.Public))
+        return Populate(vm.NewObject(), result =>
         {
-            if (!property.CanRead || property.GetIndexParameters().Length != 0)
+            foreach (var property in value.GetType().GetProperties(BindingFlags.Instance | BindingFlags.Public))
             {
-                continue;
+                if (!property.CanRead || property.GetIndexParameters().Length != 0)
+                {
+                    continue;
+                }
+
+                using var propValue = HostToHandle(vm, property.GetValue(value));
+                result.SetProp(property.Name, propValue);
             }
+        });
+    }
 
-            using var propValue = HostToHandle(vm, property.GetValue(value));
-            objectResult.SetProp(property.Name, propValue);
+    /// <summary>
+    /// Fill a new container. If any element fails (a guest allocation or property write
+    /// throws, or a host getter throws), the partial container is released and the failure
+    /// propagates.
+    /// </summary>
+    private static JSValueHandle Populate(JSValueHandle container, Action<JSValueHandle> fill)
+    {
+        try
+        {
+            fill(container);
+            return container;
         }
-
-        return objectResult;
+        catch
+        {
+            container.Dispose();
+            throw;
+        }
     }
 }
